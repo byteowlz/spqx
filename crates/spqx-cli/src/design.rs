@@ -221,6 +221,19 @@ fn validate_candidate(samples: &[f32], eos: bool) -> Result<()> {
     {
         bail!("VoiceDesign returned empty, nonfinite, out-of-range or silent audio; candidate not saved");
     }
+    // VoiceDesign is fixed at 24 kHz. Reject only an exceptionally quiet,
+    // sustained tail; EOS alone can arrive long after speech has collapsed.
+    // This is a conservative safety check, not proof that the text completed.
+    const TAIL_SAMPLES: usize = 24_000 * 5;
+    const SILENCE_RMS: f64 = 0.0005;
+    if samples.len() >= TAIL_SAMPLES {
+        let tail = &samples[samples.len() - TAIL_SAMPLES..];
+        let mean_square =
+            tail.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / TAIL_SAMPLES as f64;
+        if mean_square.sqrt() < SILENCE_RMS {
+            bail!("VoiceDesign ended after at least five seconds of near-silence; candidate not saved");
+        }
+    }
     Ok(())
 }
 
@@ -244,6 +257,27 @@ mod tests {
         assert_eq!(seeds.len(), 3);
         assert!(seeds.iter().all(|&s| i64::try_from(s).is_ok()));
         assert!(seeds[0] != seeds[1] && seeds[1] != seeds[2]);
+    }
+    #[test]
+    fn eos_after_prolonged_near_silence_is_not_a_valid_candidate() {
+        let mut collapsed = vec![0.1; 24_000];
+        collapsed.extend(vec![0.00002; 24_000 * 6]);
+        assert!(validate_candidate(&collapsed, true).is_err());
+        let mut quiet_voice = vec![0.001; 24_000 * 6];
+        quiet_voice[0] = 0.1;
+        assert!(validate_candidate(&quiet_voice, true).is_ok());
+    }
+    #[test]
+    #[ignore = "requires an explicitly supplied captured collapsed candidate WAV"]
+    fn captured_eos_collapse_is_rejected() {
+        let path = std::env::var_os("SPQX_COLLAPSE_FIXTURE").expect("fixture path required");
+        let reader = hound::WavReader::open(path).expect("fixture WAV");
+        assert_eq!(reader.spec().sample_rate, 24_000);
+        let samples: Vec<f32> = reader
+            .into_samples::<i16>()
+            .map(|sample| f32::from(sample.expect("PCM16 sample")) / 32768.0)
+            .collect();
+        assert!(validate_candidate(&samples, true).is_err());
     }
     #[test]
     fn candidate_success_requires_complete_finite_non_silent_audio() {

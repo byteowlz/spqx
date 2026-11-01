@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject VoiceDesign candidates that reach EOS only after a sustained near-silent tail, rather than saving a likely collapsed generation as successful. The conservative check does not establish transcript completeness.
+
 - Add `just install-all` to install the CLI and worker with automatic accelerator selection and the matching MLX library or pinned GGML runtime. Models remain downloaded on demand.
 
 - Stream `spqx design` candidates through the same live player as `say`; use `--no-play` for headless WAV generation. Playback can include rejected attempts; only complete validated candidates are saved. `--out` is optional when playback is enabled.
