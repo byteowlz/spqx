@@ -2,6 +2,24 @@
 
 Explicit native prototype: freeze **speaker vector + original reference codes + matching reference text**, not the vector alone. [ADR 0003](adr/0003-frozen-icl-context.md) records the trade-off. In the preceding human-listened English-reference→German pilot, vector-only lost the accent; that is not a universal claim about embedding contents.
 
+## Portable original and explicit engine conversion
+
+A portable source package preserves the **selected original** WAV and its matching transcript, separately from any later preview. Keep this package alongside the registry: it is not currently copied into the registry automatically. An optional design JSON receipt is retained verbatim as provenance, not verified as a voice identity.
+
+```sh
+spqx lab source --name "Swamp witch" --ref-audio original.wav \
+  --ref-text-file original.txt --language german --out witch-source
+# Optional on source: --design-receipt original-design.json
+spqx --config mlx-base.toml lab convert --source witch-source --out witch-mlx.json
+spqx --config mlx-base.toml lab preview "Ein neuer Satz." --icl witch-mlx.json \
+  --language german --seed 4242 --out witch-mlx-preview
+spqx lab save --draft witch-mlx-preview --name "Swamp witch"
+```
+
+Listen before explicitly saving. To add another engine, run `lab convert` with the **other engine's Base configuration**, preview it, then `lab save --voice-id <returned-id>` to attach it to the same named identity. `lab list` shows each reference ID, conditioning mode and scope; use `say --voice-id <id> --reference-id <reference-id>` to choose the desired engine-specific version. There is no automatic cross-engine substitution, and re-encoding may change the perceived voice. Source text must match what was actually spoken; this is not verified by the software.
+
+Native MLX now supports the full-ICL path with its pinned Qwen12Hz safetensors codec, using a checked frame-major/codebook-major transpose. The model/encoder/tokenizer/codec scope is distinct from GGML; frozen data cannot be loaded across those scopes. One seeded greedy MLX fixture reproduced identical PCM after the temporary original was removed. A private end-to-end fixture converted one source to MLX and GGML CPU, explicitly saved both under the same ID, and synthesized new text with each selected reference. This establishes technical custody and execution for that fixture, not human fidelity, stochastic parity, or all-platform support. The source package and original assets remain private, separate from Git and the registry unless explicitly transported.
+
 ## Extract and replay without the source WAV
 
 ```sh
@@ -36,8 +54,8 @@ Keep two capabilities separate: vector-only speaker/PCA calibration for editable
 ## Closed first qualification
 
 - Native GGML Base with pinned qwentts.cpp `5916bf7c79dbb4e66fc059cdc507a79a23a28bb4`, ABI6; no native source/ABI/worker protocol change.
-- Qualified Qwen12Hz F32 codec SHA256 `b16b95557c7c7340a121757bd6855b9609e1cf4ad3fad0778b89393293ae5f3d`. Codec tensor inspection confirms2048-entry books. Context is native `[16,T]` row-major/T-fastest int32,1–512 frames, codes0–2047. Loaded codebook count is checked through existing `qt_num_codebooks`.
-- Exact model/codec/encoder/dimension scope and context custody are validated. Unknown codec/layout/mode, changed text/codes, wrong widths and unsupported engines fail explicitly. MLX frozen ICL is not implemented; Apple Metal-JIT compilation is not inference proof.
+- Qualified GGML Qwen12Hz F32 codec SHA256 `b16b95557c7c7340a121757bd6855b9609e1cf4ad3fad0778b89393293ae5f3d`; pinned MLX safetensors codec SHA256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`. Frozen context is `[16,T]` row-major/T-fastest int32,1–512 frames, codes0–2047. MLX's `[T,16]` encoder output is checked and transposed; the GGML codebook count is checked through `qt_num_codebooks`.
+- Exact model/codec/encoder/dimension scope and context custody are validated. Unknown codec/layout/mode, changed text/codes, wrong widths and unsupported engines fail explicitly. MLX full-ICL replay has the bounded fixture proof above; standalone MLX vector-only frozen conditioning remains unsupported.
 - Live experimental Lab remains its current vector-only provider; this prototype does not silently switch old voices or the UI to v2.
 
 ## Proof

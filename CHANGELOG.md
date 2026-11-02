@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add MLX frozen full-ICL export and reload with strict model/encoder/codec scope, explicit checked code-layout conversion and seeded replay. Add portable selected-original source packages and explicit per-engine conversion; preview and explicitly attach engine-specific versions under one named identity. `lab list` reports each reference's conditioning scope. One Apple Silicon MLX replay and MLX/GGML-CPU named-reuse fixture passed; human fidelity and broader platform coverage remain open.
+
 - Reject VoiceDesign candidates that reach EOS only after a sustained near-silent tail, rather than saving a likely collapsed generation as successful. The conservative check does not establish transcript completeness.
 
 - Add `just install-all` to install the CLI and worker with automatic accelerator selection and the matching MLX library or pinned GGML runtime. Models remain downloaded on demand.

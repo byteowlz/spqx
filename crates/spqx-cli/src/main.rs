@@ -14,6 +14,7 @@ mod paths;
 mod playback;
 mod say;
 mod serve;
+mod voice_source;
 mod voices;
 mod workbench;
 

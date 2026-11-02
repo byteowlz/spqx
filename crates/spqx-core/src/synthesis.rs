@@ -272,7 +272,16 @@ impl Session {
                     u64::try_from(seed).ok(),
                     options,
                 )?,
-                _ => bail!("frozen conditioning and ICL are not implemented for MLX; no fallback"),
+                PreparedInput::Icl { prompt, seed } => NativeSession::load_frozen_icl(
+                    model,
+                    prompt,
+                    language,
+                    u64::try_from(seed).ok(),
+                    options,
+                )?,
+                PreparedInput::Frozen { .. } => {
+                    bail!("vector-only frozen conditioning is not implemented for MLX; no fallback")
+                }
             })),
             _ => bail!(
                 "{} is not implemented for {kind:?}; no fallback",
@@ -295,7 +304,9 @@ impl Session {
         match &self.inner {
             #[cfg(feature = "qwentts")]
             Inner::Ggml(engine) => engine.frozen_icl(),
-            #[cfg(any(spqx_mlx, feature = "tch-backend"))]
+            #[cfg(spqx_mlx)]
+            Inner::Native(engine) => engine.frozen_icl(),
+            #[cfg(all(feature = "tch-backend", not(spqx_mlx)))]
             _ => bail!("full ICL export is not implemented for this engine; no fallback"),
         }
     }
@@ -339,6 +350,19 @@ impl Session {
                     NativeMode::Reference(reference) => {
                         native.inference.generate_with_icl_session_streaming(
                             reference,
+                            text,
+                            sampling.temperature,
+                            sampling.top_k,
+                            sampling.max_new_tokens,
+                            sampling.chunk_size,
+                            deliver,
+                        )?
+                    }
+                    #[cfg(spqx_mlx)]
+                    NativeMode::FrozenIcl { session, seed, .. } => {
+                        let _seed = crate::random::SeedGuard::new(*seed);
+                        native.inference.generate_with_icl_session_streaming(
+                            session,
                             text,
                             sampling.temperature,
                             sampling.top_k,
@@ -414,10 +438,26 @@ fn checked_seed(seed: Option<u64>) -> Result<i64> {
 struct NativeSession {
     inference: crate::inference::TTSInference,
     mode: NativeMode,
+    #[cfg(spqx_mlx)]
+    reference_data: Option<NativeReferenceData>,
+}
+#[cfg(spqx_mlx)]
+struct NativeReferenceData {
+    model: std::path::PathBuf,
+    text: String,
+    audio_sha256: String,
+    embedding: crate::tensor::Tensor,
+    codes: Vec<Vec<i64>>,
 }
 #[cfg(any(spqx_mlx, feature = "tch-backend"))]
 enum NativeMode {
     Reference(crate::inference::IclSession),
+    #[cfg(spqx_mlx)]
+    FrozenIcl {
+        session: crate::inference::IclSession,
+        prompt: Box<crate::icl::FrozenIcl>,
+        seed: Option<u64>,
+    },
     #[cfg(spqx_mlx)]
     Design {
         session: crate::inference::DesignSession,
@@ -462,8 +502,14 @@ impl NativeSession {
         )?;
         let encoder =
             AudioEncoder::load(&model.join("speech_tokenizer/model.safetensors"), device)?;
+        #[cfg(spqx_mlx)]
+        let audio_sha256 = crate::conditioning::hash_file(reference)?;
         let (samples, rate) =
             load_wav_file(reference.to_str().context("reference path must be UTF-8")?)?;
+        #[cfg(spqx_mlx)]
+        if crate::conditioning::hash_file(reference)? != audio_sha256 {
+            bail!("reference audio changed during preparation");
+        }
         let wanted = inference.config().speaker_encoder_config.sample_rate;
         let samples = if rate == wanted {
             samples
@@ -476,6 +522,14 @@ impl NativeSession {
         Ok(Self {
             inference,
             mode: NativeMode::Reference(reference),
+            #[cfg(spqx_mlx)]
+            reference_data: Some(NativeReferenceData {
+                model: model.to_owned(),
+                text: transcript.to_owned(),
+                audio_sha256,
+                embedding,
+                codes,
+            }),
         })
     }
     /// Description-only conditioning: official prompt, no speaker, explicit checkpoint kind.
@@ -502,8 +556,110 @@ impl NativeSession {
         Ok(Self {
             inference,
             mode: NativeMode::Design { session, seed },
+            reference_data: None,
         })
     }
+
+    #[cfg(spqx_mlx)]
+    fn load_frozen_icl(
+        model: &Path,
+        prompt: &crate::icl::FrozenIcl,
+        language: &str,
+        seed: Option<u64>,
+        options: &EngineOptions,
+    ) -> Result<Self> {
+        if !["auto", "metal", "gpu"].contains(&options.device.to_lowercase().as_str()) {
+            bail!("MLX requires its Metal device; no fallback");
+        }
+        prompt.validate()?;
+        prompt
+            .speaker
+            .require_scope(&mlx_icl_scope(model, prompt.speaker.values.len())?)?;
+        let codes = prompt.context.frame_major_codes()?;
+        crate::backend::mlx::stream::init_mlx(true);
+        let inference = crate::inference::TTSInference::new(model, crate::tensor::Device::Cpu)?;
+        let embedding = crate::tensor::Tensor::from_slice_f32(&prompt.speaker.values);
+        let session =
+            inference.prepare_icl_session(&prompt.context.text, &codes, &embedding, language)?;
+        Ok(Self {
+            inference,
+            mode: NativeMode::FrozenIcl {
+                session,
+                prompt: Box::new(prompt.clone()),
+                seed,
+            },
+            reference_data: None,
+        })
+    }
+
+    #[cfg(spqx_mlx)]
+    fn frozen_icl(&self) -> Result<crate::icl::FrozenIcl> {
+        if let NativeMode::FrozenIcl { prompt, .. } = &self.mode {
+            return Ok((**prompt).clone());
+        }
+        let data = self
+            .reference_data
+            .as_ref()
+            .context("this session has no ICL reference; no substitution")?;
+        let values = data.embedding.to_vec_f32();
+        let scope = mlx_icl_scope(&data.model, values.len())?;
+        let speaker = crate::conditioning::FrozenConditioning {
+            version: 1,
+            scope: scope.clone(),
+            values,
+            recipe: None,
+        };
+        let context = crate::icl::IclContext::from_frame_major(
+            scope,
+            &data.codes,
+            data.text.clone(),
+            data.audio_sha256.clone(),
+        )?;
+        crate::icl::FrozenIcl::new(speaker, context)
+    }
+}
+
+/// Fingerprint all artifacts that affect native MLX reference preparation and text conditioning.
+#[cfg(spqx_mlx)]
+fn mlx_icl_scope(model: &Path, dimension: usize) -> Result<crate::conditioning::ConditioningScope> {
+    use crate::conditioning::{hash_bytes, hash_file, ConditioningBackend, ConditioningScope};
+    let config = crate::config::Qwen3TTSConfig::from_file(&model.join("config.json"))?;
+    if config.tts_model_type.as_deref() != Some("base") {
+        bail!("MLX frozen ICL requires a Base checkpoint");
+    }
+    if dimension != config.speaker_encoder_config.enc_dim
+        || dimension != config.talker_config.hidden_size
+    {
+        bail!("MLX frozen ICL speaker width does not match the loaded model");
+    }
+    let mut manifest = String::new();
+    for name in [
+        "model.safetensors",
+        "config.json",
+        "vocab.json",
+        "merges.txt",
+        "tokenizer_config.json",
+        "speech_tokenizer/config.json",
+    ] {
+        manifest.push_str(name);
+        manifest.push(':');
+        manifest.push_str(&hash_file(&model.join(name))?);
+        manifest.push('\n');
+    }
+    let codec_sha256 = hash_file(&model.join("speech_tokenizer/model.safetensors"))?;
+    if codec_sha256 != crate::icl::QWEN_12HZ_MLX_CODEC {
+        bail!("unsupported MLX ICL codec; no codec substitution");
+    }
+    let scope = ConditioningScope {
+        backend: ConditioningBackend::Mlx,
+        model_sha256: hash_bytes(manifest.as_bytes()),
+        codec_sha256,
+        encoder: "spqx/mlx-qwen3-icl-encoder-v1".into(),
+        dimension,
+        representation: "raw-f32".into(),
+    };
+    scope.validate()?;
+    Ok(scope)
 }
 
 #[cfg(test)]

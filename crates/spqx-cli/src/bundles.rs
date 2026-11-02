@@ -123,7 +123,7 @@ impl VoiceBundle {
         Ok(())
     }
 }
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -136,7 +136,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-fn read_asset(root: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_asset(root: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
     let path = root.join(name);
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(

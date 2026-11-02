@@ -40,6 +40,10 @@ enum LabCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Preserve the exact selected original reference for explicit engine conversion.
+    Source(crate::voice_source::SourceArgs),
+    /// Explicitly encode a preserved original reference for the configured target engine.
+    Convert(crate::voice_source::ConvertArgs),
     /// Fit genuine PCA to independent vectors from exactly one conditioning space.
     Fit {
         /// Repeat NAME=vector.json; names are labels, not identity links.
@@ -236,6 +240,8 @@ pub fn run(args: LabArgs, common: &CommonOpts) -> Result<()> {
                 serde_json::json!({"conditioning":out,"scope":scope,"mode":if full_icl{"full_icl"}else{"vector_only"},"recognition_enrolled":false})
             );
         }
+        LabCommand::Source(args) => args.run()?,
+        LabCommand::Convert(args) => args.run(common)?,
         LabCommand::Fit {
             source,
             components,
@@ -296,7 +302,32 @@ pub fn run(args: LabArgs, common: &CommonOpts) -> Result<()> {
         }
         LabCommand::List { registry } => {
             let data = crate::bundles::store(registry.as_deref())?.load()?;
-            let voices:Vec<_>=data.identities.iter().filter_map(|v|v.synthesis_profile(crate::bundles::ENGINE).map(|p|serde_json::json!({"voice_id":v.id,"display_name":v.display_name,"references":p.references}))).collect();
+            let mut voices = Vec::new();
+            for identity in &data.identities {
+                if let Some(profile) = identity.synthesis_profile(crate::bundles::ENGINE) {
+                    let mut references = Vec::new();
+                    for reference in &profile.references {
+                        let mut item = serde_json::to_value(reference)?;
+                        let resolved = crate::bundles::resolve(
+                            &identity.id,
+                            Some(&reference.id),
+                            registry.as_deref(),
+                        )?;
+                        item["conditioning_scope"] =
+                            serde_json::to_value(resolved.frozen.as_ref().map(|f| &f.scope))?;
+                        item["conditioning_mode"] =
+                            serde_json::json!(if resolved.icl_context.is_some() {
+                                "full_icl"
+                            } else if resolved.frozen.is_some() {
+                                "vector_only"
+                            } else {
+                                "reference"
+                            });
+                        references.push(item);
+                    }
+                    voices.push(serde_json::json!({"voice_id":identity.id,"display_name":identity.display_name,"references":references}));
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&voices)?);
         }
     }
@@ -357,7 +388,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     );
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent().filter(|v| !v.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }

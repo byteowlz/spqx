@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Qualified codec artifact, not an inference from equal dimensions or a model family name.
 pub const QWEN_12HZ_CODEC: &str =
     "b16b95557c7c7340a121757bd6855b9609e1cf4ad3fad0778b89393293ae5f3d";
+/// Pinned native MLX Qwen3 tokenizer checkpoint, distinct from the GGUF codec.
+pub const QWEN_12HZ_MLX_CODEC: &str =
+    "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258";
 /// Closed format limits the native pointer's readable shape and embedding indices.
 pub const CODEBOOKS: usize = 16;
 /// Number of entries in each qualified RVQ codebook, excluding Talker control tokens.
@@ -68,7 +71,11 @@ impl IclContext {
             self.version == 1 && self.format == FORMAT,
             "unsupported ICL context version/layout"
         );
-        ensure!(self.scope.backend==ConditioningBackend::Ggml && self.scope.codec_sha256==QWEN_12HZ_CODEC,"ICL context requires the qualified native Qwen12Hz codec; no codec/backend substitution");
+        let codec_ok = match self.scope.backend {
+            ConditioningBackend::Ggml => self.scope.codec_sha256 == QWEN_12HZ_CODEC,
+            ConditioningBackend::Mlx => self.scope.codec_sha256 == QWEN_12HZ_MLX_CODEC,
+        };
+        ensure!(codec_ok, "ICL context requires a qualified Qwen12Hz codec for its backend; no codec/backend substitution");
         ensure!(
             self.codebooks == CODEBOOKS && (1..=MAX_REFERENCE_FRAMES).contains(&self.frames),
             "invalid ICL codebook/frame shape"
@@ -92,6 +99,45 @@ impl IclContext {
         );
         Ok(())
     }
+    /// Convert validated codebook-major custody into the frame-major form consumed by MLX.
+    pub fn frame_major_codes(&self) -> Result<Vec<Vec<i64>>> {
+        self.validate()?;
+        Ok((0..self.frames)
+            .map(|frame| {
+                (0..self.codebooks)
+                    .map(|codebook| i64::from(self.codes[codebook * self.frames + frame]))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Transpose MLX's frame-major encoder output into the frozen codebook-major layout.
+    pub fn from_frame_major(
+        scope: ConditioningScope,
+        frames: &[Vec<i64>],
+        text: String,
+        source_audio_sha256: String,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=MAX_REFERENCE_FRAMES).contains(&frames.len()),
+            "invalid ICL frame count"
+        );
+        ensure!(
+            frames.iter().all(|frame| frame.len() == CODEBOOKS
+                && frame
+                    .iter()
+                    .all(|&code| (0..i64::from(CODEBOOK_SIZE)).contains(&code))),
+            "invalid ICL frame code count/range"
+        );
+        let mut codes = Vec::with_capacity(CODEBOOKS * frames.len());
+        for codebook in 0..CODEBOOKS {
+            for frame in frames {
+                codes.push(frame[codebook] as i32);
+            }
+        }
+        Self::from_native(scope, frames.len(), codes, text, source_audio_sha256)
+    }
+
     fn digest(&self) -> Result<String> {
         let mut payload = self.clone();
         payload.sha256.clear();
@@ -217,6 +263,41 @@ mod tests {
         let mut incompatible = updated.speaker.clone();
         incompatible.scope.model_sha256 = "d".repeat(64);
         assert!(updated.with_speaker(incompatible).is_err());
+    }
+    #[test]
+    fn mlx_context_roundtrips_frame_major_without_cross_engine_substitution() {
+        let mut scope = fixture().speaker.scope;
+        scope.backend = ConditioningBackend::Mlx;
+        scope.codec_sha256 = QWEN_12HZ_MLX_CODEC.into();
+        let frames: Vec<Vec<i64>> = (0..3)
+            .map(|t| (0..16).map(|q| q * 10 + t).collect())
+            .collect();
+        let context = IclContext::from_frame_major(
+            scope.clone(),
+            &frames,
+            "Original text".into(),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert_eq!(context.frame_major_codes().unwrap(), frames);
+        assert_eq!(&context.codes[..6], &[0, 1, 2, 10, 11, 12]);
+        let mut bad = frames.clone();
+        bad[0].pop();
+        assert!(
+            IclContext::from_frame_major(scope.clone(), &bad, "text".into(), "b".repeat(64))
+                .is_err()
+        );
+        bad = frames;
+        bad[0][0] = 2048;
+        assert!(
+            IclContext::from_frame_major(scope.clone(), &bad, "text".into(), "b".repeat(64))
+                .is_err()
+        );
+        scope.codec_sha256 = QWEN_12HZ_CODEC.into();
+        assert!(
+            IclContext::from_frame_major(scope, &[vec![0; 16]], "text".into(), "b".repeat(64))
+                .is_err()
+        );
     }
     #[test]
     fn malformed_or_tampered_context_fails_without_native_calls() {
