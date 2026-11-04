@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Enable ARM SHA-256 acceleration for model and conditioning checksums. Cached-model verification retains full size/hash checks; x86 builds keep their existing feature selection. This reduces verification work, not model loading or synthesis latency.
+
 - Add MLX frozen full-ICL export and reload with strict model/encoder/codec scope, explicit checked code-layout conversion and seeded replay. Add portable selected-original source packages and explicit per-engine conversion; preview and explicitly attach engine-specific versions under one named identity. `lab list` reports each reference's conditioning scope. One Apple Silicon MLX replay and MLX/GGML-CPU named-reuse fixture passed; human fidelity and broader platform coverage remain open.
 
 - Reject VoiceDesign candidates that reach EOS only after a sustained near-silent tail, rather than saving a likely collapsed generation as successful. The conservative check does not establish transcript completeness.

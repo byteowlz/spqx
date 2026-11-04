@@ -12,7 +12,7 @@ Explicit local paths are never repaired or replaced. Custom model IDs remain cac
 
 `--offline` / `SPQX_OFFLINE`, `[model] offline=true` and `HF_HUB_OFFLINE=1` prohibit model requests; `model.auto_download=false` disables implicit acquisition (explicit `models download` can prefetch unless offline). Cache selection is SPQX_MODELS_DIR, HF_HUB_CACHE, HF_HOME/hub, paths.models_dir, then the existing user HF cache.
 
-A per-repository OS file lock serializes consumers. Files stream into same-directory temporary files, are size/hash checked, fsynced and atomically committed. Interrupted/corrupt transfers cannot become usable model files; subsequent attempts retain valid completed files. An intact cached snapshot works offline. Existing supported snapshots are integrity-checked before use, so cache verification is startup work, not streaming TTFA.
+A per-repository OS file lock serializes consumers. Files stream into same-directory temporary files, are size/hash checked, fsynced and atomically committed. Interrupted/corrupt transfers cannot become usable model files; subsequent attempts retain valid completed files. An intact cached snapshot works offline. Existing supported snapshots are integrity-checked before use, so cache verification is startup work, not streaming TTFA. ARM builds enable `sha2/asm` for runtime-selected SHA acceleration; `sha2` 0.10 otherwise uses software SHA-256 on aarch64. This leaves the verification policy and digests unchanged. The regression harness is three repeated offline `models download` runs against the same intact snapshot, compared with explicit-path resolution; profile the process to distinguish hashing from model loading and inference.
 
 ## Operation-compatible profiles
 
