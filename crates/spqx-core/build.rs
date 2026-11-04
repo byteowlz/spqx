@@ -4,6 +4,10 @@
 // 1. Builds the mlx-c library from the git submodule via CMake
 // 2. Emits linker directives for mlx-c, MLX, Metal, and system frameworks
 
+#[cfg(feature = "mlx")]
+#[path = "build_support/metal.rs"]
+mod metal;
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(spqx_mlx)");
     let apple_silicon = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
@@ -82,7 +86,19 @@ fn build_mlx() {
     };
 
     let mut dst = build_mlx_c();
-    if patch_metal_version(&dst) {
+    let version_patched = patch_metal_version(&dst);
+    // The final archive link must target the same OS as each AIR object.
+    // Otherwise a newer SDK silently stamps a library older macOS cannot load.
+    let kernels_cmake = dst.join("build/_deps/mlx-src/mlx/backend/metal/kernels/CMakeLists.txt");
+    let source = std::fs::read_to_string(&kernels_cmake)
+        .expect("failed to read pinned MLX Metal build recipe");
+    let link_patch = metal::patch_metallib_link_target(&source)
+        .expect("failed to preserve MLX Metal deployment target");
+    let link_patched = link_patch.is_some();
+    if let Some(patched) = link_patch {
+        std::fs::write(&kernels_cmake, patched).expect("failed to patch MLX Metal archive link");
+    }
+    if version_patched || link_patched {
         dst = build_mlx_c();
     }
 
