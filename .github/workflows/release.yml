@@ -48,4 +48,4 @@ jobs:
             notes=(--generate-notes)
           fi
           gh release create --verify-tag --title "$RELEASE_TAG" "${notes[@]}" "$RELEASE_TAG" \
-            dist/release/*.tar.gz dist/release/*.zip dist/release/checksums.txt
+            dist/release/*.tar.gz dist/release/*.zip dist/release/*.sha256 dist/release/checksums.txt
