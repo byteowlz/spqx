@@ -69,7 +69,7 @@ Use an x64 Visual Studio developer command prompt with CMake and Ninja on PATH. 
 just runtime-windows-cpu C:/src/qwentts.cpp C:/build/qwen-cpu
 ```
 
-Keep `qwen.dll`, `ggml.dll`, `ggml-base.dll` and `ggml-cpu.dll` together. The tested build disables OpenMP/BLAS and uses AVX2; `GGML_NATIVE=OFF` does not by itself establish compatibility with older non-AVX2 CPUs. MSVC runtime dependency/redistribution requirements remain part of release qualification.
+Keep `qwen.dll`, `ggml.dll`, `ggml-base.dll` and `ggml-cpu.dll` together. The tested build disables OpenMP/BLAS and uses AVX2; `GGML_NATIVE=OFF` does not by itself establish compatibility with older non-AVX2 CPUs. Install the [Microsoft Visual C++ v14 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) if it is not already installed.
 
 For the opt-in end-to-end test, prepare an absolute `SPQX_TEST_ASSETS` directory with `models/` containing the tested pair below, `references/{en,de}.{wav,txt}` containing lawful synthetic references and matching UTF-8 transcripts, and `runtime/lib/` containing the native CPU libraries. `SPQX_TEST_OUTPUT` optionally names a fresh output directory for WAVs/logs.
 
@@ -83,7 +83,7 @@ The test uses a native pipe-reader thread rather than POSIX-only pipe selectors.
 
 `bash scripts/build-bundle.sh <target> cpu|cuda|mlx` and `scripts\\build-bundle.cmd` (Windows x64 CPU) build explicit lean release features. They omit `legacy-api` and therefore legacy HTTP/LAME/Opus encoders and libtorch. Default core-library builds retain `legacy-api` for compatibility.
 
-Bundles contain the CLI/worker, matching native libraries or MLX metallib, installers, per-file hashes, original Rust crate sources/notices, native corresponding sources and vendor terms. CUDA includes unmodified CUDA runtime/cuBLAS redistributables, not drivers. Windows includes app-local release CRT DLLs from the licensed VS redistribution directory, not debug/runtime utility files. Windows release producers must have appropriate Visual Studio redistribution rights; end-user runtime terms alone are not a distributor grant. Source/build tooling is not a legal clearance service.
+Bundles contain the CLI/worker, matching native libraries or MLX metallib, installers, per-file hashes, original Rust crate sources/notices, native corresponding sources and vendor terms. CUDA includes unmodified CUDA runtime/cuBLAS redistributables, not drivers. Windows ships the CPU engine DLLs but not Microsoft's CRT DLLs or installer. The Microsoft Visual C++ Redistributable is a separate system dependency; SPQX does not download or install it.
 
 `uv run --no-project scripts/package.py --verify <extracted-root>` checks the recorded files. `install.sh --bundle <archive>` verifies its adjacent `.sha256` and installs without replacing existing commands/configuration. Extracted Windows bundles use `install.cmd [destination]`. No installer changes services, PATH, execution policy, model files or reference recordings. A Linux wrapper sets only its process-local library path; do not run the `-real` executable directly. Use a fresh destination for side-by-side upgrades.
 

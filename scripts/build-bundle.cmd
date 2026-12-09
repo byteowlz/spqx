@@ -40,10 +40,6 @@ cmake --build target\bundle-runtime-cpu\build --target qwen --parallel 2
 if errorlevel 1 exit /b 1
 mkdir target\bundle-runtime-cpu\lib
 copy /Y target\bundle-runtime-cpu\build\*.dll target\bundle-runtime-cpu\lib\ >nul
-if not defined VCToolsRedistDir exit /b 2
-set "EXTRAS="
-for %%i in ("%VCToolsRedistDir%x64\Microsoft.VC143.CRT\*.dll") do call set EXTRAS=%%EXTRAS%% --extra-library "%%~fi"
-uv run --no-project scripts\vendor_notices.py target\MSVC-REDISTRIBUTION.txt
-if errorlevel 1 exit /b 1
-uv run --no-project scripts\package.py --target x86_64-pc-windows-msvc --backend cpu --features qwentts,playback --binaries target\release --runtime target\bundle-runtime-cpu\lib --native-source "%SPQX_QWENTTS_SOURCE%" --output dist\release --extra-license target\MSVC-REDISTRIBUTION.txt --extra-license target\MSVC-RUNTIME-LICENSE.txt --extra-license target\MSVC-RUNTIME-LICENSE.docx %EXTRAS% --requirement "Windows 10/11 x64 with AVX2; no GPU, Python or libtorch required"
+rem The Microsoft CRT is an external system prerequisite; only package our engine DLLs.
+uv run --no-project scripts\package.py --target x86_64-pc-windows-msvc --backend cpu --features qwentts,playback --binaries target\release --runtime target\bundle-runtime-cpu\lib --native-source "%SPQX_QWENTTS_SOURCE%" --output dist\release --requirement "Windows 10/11 x64 with AVX2 and Microsoft Visual C++ v14 Redistributable (x64); no GPU, Python or libtorch required"
 exit /b %ERRORLEVEL%

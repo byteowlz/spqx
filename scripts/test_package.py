@@ -110,6 +110,12 @@ class Integrity(unittest.TestCase):
             stage_voqx(stage, dict(meta, source=meta["source"].replace(pin, "0" * 40)),
                        package.copy_file, package.digest)
 
+    def test_windows_bundle_uses_the_system_crt(self):
+        builder = (Path(__file__).parent / "build-bundle.cmd").read_text()
+        self.assertIn("Visual C++ v14 Redistributable (x64)", builder)
+        self.assertNotIn("VCToolsRedistDir", builder)
+        self.assertNotIn("--extra-library", builder)
+
     def test_old_zip_timestamp(self):
         os.utime(self.root/'file',(0,0))
         archive=package.write_archive(self.root,True)
