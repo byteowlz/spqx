@@ -15,6 +15,8 @@ import struct
 import tarfile
 import zipfile
 
+from public_rust_source import stage_voqx
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -73,6 +75,9 @@ def rust_materials(stage, target, features):
         name = package["name"] + "-" + package["version"]
         if package["name"] in ("mp3lame-encoder", "mp3lame-sys", "audiopus_sys", "tch", "torch-sys"):
             raise ValueError("portable bundle unexpectedly enables legacy native dependency " + name)
+        if package["name"] == "voqx-core" and package["source"].startswith("git+"):
+            records.append(stage_voqx(stage, package, copy_file, digest))
+            continue
         manifest = Path(package["manifest_path"])
         directory = manifest.parent
         # Cargo registry archives are the original full corresponding crate sources.

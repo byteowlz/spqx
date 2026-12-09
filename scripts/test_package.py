@@ -75,6 +75,41 @@ class Integrity(unittest.TestCase):
         with tarfile.open(stage / "sources/spqx.tar.gz") as archive:
             self.assertEqual({entry.name for entry in archive if entry.isfile()}, set(paths))
 
+    def test_pinned_public_git_dependency_has_archive_and_license(self):
+        import tarfile
+        from public_rust_source import stage_voqx
+
+        repo = self.root / "voqx"
+        repo.mkdir()
+        crate = repo / "crates/voqx-core/Cargo.toml"
+        crate.parent.mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "clippy.toml",
+                     "crates/voqx-core/Cargo.toml", "AGENTS.md"):
+            (repo / name).write_text("synthetic fixture\n")
+        git = ["git", "-C", str(repo), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
+        pin = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+        meta = {"name": "voqx-core", "version": "0.1.0", "license": "MIT", "manifest_path": str(crate),
+                "source": f"git+https://github.com/byteowlz/voqx.git?rev={pin}#{pin}"}
+        stage = self.root / "materials"
+        receipt = stage_voqx(stage, meta, package.copy_file, package.digest)
+        self.assertEqual(receipt["revision"], pin)
+        self.assertEqual(receipt["notices"], ["LICENSE"])
+        archive_path = stage / receipt["source_archive"]
+        self.assertEqual(package.digest(archive_path), receipt["source_sha256"])
+        with tarfile.open(archive_path) as archive:
+            members = [entry.name for entry in archive if entry.isfile()]
+            self.assertTrue(any(name.endswith("/crates/voqx-core/Cargo.toml") for name in members))
+            self.assertFalse(any(name.endswith("/AGENTS.md") for name in members))
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            stage_voqx(stage, dict(meta, source=meta["source"].replace("github.com", "example.invalid")),
+                       package.copy_file, package.digest)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            stage_voqx(stage, dict(meta, source=meta["source"].replace(pin, "0" * 40)),
+                       package.copy_file, package.digest)
+
     def test_old_zip_timestamp(self):
         os.utime(self.root/'file',(0,0))
         archive=package.write_archive(self.root,True)
