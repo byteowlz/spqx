@@ -30,6 +30,8 @@ fn server(body: &[u8], declared: usize) -> (String, thread::JoinHandle<String>) 
                 Err(e) => panic!("fixture did not receive request: {e}"),
             }
         };
+        // Darwin can inherit O_NONBLOCK from the polling listener; a timeout alone does not clear it.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -45,6 +47,24 @@ fn server(body: &[u8], declared: usize) -> (String, thread::JoinHandle<String>) 
     });
     (format!("http://{address}"), join)
 }
+#[test]
+fn accepted_download_socket_waits_for_request_bytes() {
+    use std::net::TcpStream;
+    let (origin, join) = server(b"ok", 2);
+    let mut client = TcpStream::connect(origin.strip_prefix("http://").unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    client
+        .write_all(b"GET /delayed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    assert!(response.ends_with(b"ok"));
+    assert!(join.join().unwrap().starts_with("GET /delayed"));
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(3))
@@ -71,7 +91,11 @@ fn slow_transfer_updates_the_real_download_path() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0; 4096];
-        stream.read(&mut request).unwrap();
+        let received = stream.read(&mut request).unwrap();
+        assert!(
+            received > 0,
+            "fixture must receive a request before responding"
+        );
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

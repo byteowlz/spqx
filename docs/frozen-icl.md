@@ -1,6 +1,6 @@
 # Frozen full-ICL voices
 
-Explicit native prototype: freeze **speaker vector + original reference codes + matching reference text**, not the vector alone. [ADR 0003](adr/0003-frozen-icl-context.md) records the trade-off. In the preceding human-listened English-reference→German pilot, vector-only lost the accent; that is not a universal claim about embedding contents.
+Explicit native prototype: freeze **speaker vector + original reference codes + matching reference text**, not the vector alone. A design record keeps the trade-off. In the preceding human-listened English-reference→German pilot, vector-only lost the accent; that is not a universal claim about embedding contents.
 
 ## Portable original and explicit engine conversion
 

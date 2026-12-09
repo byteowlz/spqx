@@ -131,6 +131,22 @@ impl Drop for StdoutGuard {
     }
 }
 
+/// Read a regular UTF-8 file with a bounded byte count; directory/FIFO inputs are refused.
+pub fn read_text_file(path: &std::path::Path, max: u64) -> anyhow::Result<String> {
+    use std::io::Read;
+    if !std::fs::metadata(path)?.is_file() {
+        anyhow::bail!("input must be a regular file");
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(max.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        anyhow::bail!("input exceeds byte limit {max}");
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

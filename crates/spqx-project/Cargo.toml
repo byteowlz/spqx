@@ -1,0 +1,16 @@
+[package]
+name = "spqx-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Renderer-independent SPQX speech projects, edit commands and durable audio assets"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+schemars = "1.2"
+sha2 = "0.10"
+fs2 = "0.4"
+hound = "3.5"
+tempfile = "3"
+libc = "0.2"

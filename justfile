@@ -177,11 +177,11 @@ check-selected accel=default_accel:
     set -euo pipefail
     resolved=$(bash scripts/accel-env.sh "${1:-auto}") || exit 2
     eval "$resolved"
-    cargo check --locked -p spqx-core -p spqx-cli --no-default-features --features "$SPQX_FEATURES" --all-targets
+    cargo check --locked -p spqx-core -p spqx-cli -p spqx-project --no-default-features --features "$SPQX_FEATURES" --all-targets
 
 # Model-free portable check: no MLX, libtorch or LAME.
 check-portable:
-    cargo check --locked -p spqx-core -p spqx-cli --no-default-features --features qwentts
+    cargo check --locked -p spqx-core -p spqx-cli -p spqx-project --no-default-features --features qwentts
 
 # Lint the selected accelerator's feature set; extra arguments go to clippy.
 clippy accel=default_accel *args:
@@ -231,7 +231,23 @@ test accel=default_accel:
 
 # Model-free contract/config/stdout tests; no inference.
 test-portable:
-    cargo test --locked -p spqx-core -p spqx-cli --no-default-features --features qwentts --lib --bins --tests
+    cargo test --locked -p spqx-core -p spqx-cli -p spqx-project --no-default-features --features qwentts --lib --bins --tests
+
+# Admitted MLX switch/PCM/cancellation benchmark; requires explicit paths and fresh output.
+benchmark-voice-switch *args:
+    uv run --no-project scripts/benchmark_voice_switch.py {{args}}
+
+# Admitted batch/say seeded WAV parity and no-load resume; explicit fixture env required.
+test-native-batch accel=default_accel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    resolved=$(bash scripts/accel-env.sh "${1:-auto}") || exit 2
+    eval "$resolved"
+    cargo test --locked --release -p spqx-cli --no-default-features --features "$SPQX_FEATURES" --test batch_native --no-run
+    if [[ ",$SPQX_FEATURES," == *,mlx,* ]]; then
+        bash scripts/stage-metallib.sh "{{target_dir}}/release" release
+    fi
+    cargo test --locked --release -p spqx-cli --no-default-features --features "$SPQX_FEATURES" --test batch_native -- --ignored --test-threads=1
 
 # Opt-in real CPU/DLL/stdio acceptance; see docs/portable-engines.md for SPQX_TEST_ASSETS.
 test-native-cpu:

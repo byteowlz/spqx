@@ -39,6 +39,14 @@ practical.
 - Numerical guardrails ship as tests: full-batch quantized matmul against a
   chunked reference, and sampling-penalty parity against the Python semantics.
 
+## Speech projects
+
+`spqx project` provides model-free create/inspect/plan/edit, revision-guarded
+undo/redo, completed-take import and sample-exact WAV arrangement export. State
+and audio live in one portable project directory, shared by CLI and future
+frontends. This initial project core is not yet the complete Voice Studio UI.
+Run `spqx project --help` or `spqx --json project schema` for its contract.
+
 ## Binaries
 
 - `spqx-tts-worker` — persistent binary-framed worker (stdin/stdout, 9-byte
@@ -46,7 +54,7 @@ practical.
   [PiBot](https://github.com/badlogic/pibot)/[foxline](https://github.com/byteowlz/foxline)
   Python worker protocol and CLI. `pibot-tts-worker` remains as an
   upstream-name alias.
-- `spqx` — unified `say`, `design`, `serve`, voice registry and configuration CLI.
+- `spqx` — unified `say`, `design`, `serve`, `service`, voice registry and configuration CLI.
 - The following tensor-level diagnostics require `legacy-tools` plus `mlx` or
   `tch-backend`; portable users should use `spqx say`/`serve`:
 - `tts` — one-shot text-to-speech with preset voices.
@@ -70,6 +78,40 @@ just build-portable
 
 Published release bundles remain macOS-only for now. The historical timings
 above are MLX measurements, not cross-platform or audible-playback guarantees.
+
+### Offline bulk jobs
+
+`spqx batch jobs.jsonl --out output --voice narrator --seed 42` reuses one
+model for sequential items, writes WAV/manifests, records rejects without rerolls
+and resumes from durable receipts. Phase 1 requires `--batch 1`; it is not true
+batched decoding. See [the job contract and limits](docs/batch.md).
+
+### Per-request worker voices
+
+`serve` retains its fixed-default binary protocol. Negotiated version-2 requests
+can select a registry voice and language on MLX, sharing one model with a bounded
+conditioning LRU (`--voice-cache-size 8`). Other engines explicitly reject those
+overrides; legacy clients are unchanged. See [the wire contract and diagnostics](docs/worker-protocol.md).
+
+### Warm CLI speech and service lifecycle
+
+On Unix, `say` reuses one private prepared voice session without changing model
+precision, sampling or audio processing. `--cold` keeps the one-shot path.
+
+```sh
+spqx say "Hello." --voice my-voice
+spqx service start
+spqx service status --json
+spqx service run       # foreground, suitable for optional supervision
+spqx service restart
+spqx service stop
+```
+
+Idle releases the model; explicit start/run can retain a lightweight controller.
+Standalone mode needs no dpty. Optional, explicitly configured dpty supervision
+adds `service enable|disable` for a dedicated owned recipe; disable does not stop
+active work. Nothing edits shared loadouts or installs platform boot services.
+See [configuration, lifecycle and verification limits](docs/service.md).
 
 ### Prompt-designed voices
 
@@ -187,7 +229,7 @@ cargo test --release --no-default-features --features mlx \
 
 ## Frozen voices and PCA
 
-`spqx lab` extracts model-scoped vectors, fits genuine PCA, explicitly previews edits and saves the exact vector plus audition WAV/text. Explicit canonical saving uses voqx; `say --voice-id` reuses frozen conditioning without re-encoding the WAV. Native GGML/CUDA is qualified; MLX frozen-input/VoiceDesign inference remains separate work. See [workflow and compatibility](docs/frozen-voices.md), the explicit [full-ICL freeze/replay prototype](docs/frozen-icl.md), and the [experimental slider/A-B Lab](demos/voice-lab/README.md).
+`spqx lab` extracts model-scoped vectors, fits genuine PCA, explicitly previews edits and saves the exact vector plus audition WAV/text. Explicit canonical saving uses voqx; `say --voice-id` reuses frozen conditioning without re-encoding the WAV. Native GGML/CUDA is qualified; MLX frozen-input/VoiceDesign inference remains separate work. See [workflow and compatibility](docs/frozen-voices.md) and the explicit [full-ICL freeze/replay prototype](docs/frozen-icl.md).
 
 ## Voice references
 

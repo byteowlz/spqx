@@ -537,6 +537,7 @@ impl Session {
         &self,
         text: &str,
         sampling: &Sampling,
+        seed_override: Option<u64>,
         audio: F,
         cancelled: C,
     ) -> Result<Stop>
@@ -556,6 +557,9 @@ impl Session {
         };
         let user = (&mut state as *mut Callback<F, C>).cast::<c_void>();
         let mut params = self.params(&text, sampling)?;
+        if let Some(seed) = seed_override {
+            params.seed = i64::try_from(seed).context("seed exceeds native range")?;
+        }
         params.cancel = Some(cancel::<F, C>);
         params.cancel_user = user;
         params.chunk = Some(chunk::<F, C>);

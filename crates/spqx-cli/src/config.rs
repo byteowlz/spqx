@@ -34,6 +34,10 @@ pub struct Config {
     pub api: ApiConfig,
     /// Directory overrides.
     pub paths: PathsConfig,
+    /// Private, bounded prepared-session reuse for ordinary Unix CLI speech.
+    pub warm: WarmConfig,
+    /// Optional external supervision; standalone operation has no dpty dependency.
+    pub service: ServiceConfig,
 }
 
 /// Model selection.
@@ -148,6 +152,63 @@ impl Default for ApiConfig {
             ip: "127.0.0.1".to_string(),
             port: 8331,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Supervisor {
+    #[default]
+    Standalone,
+    Dpty,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ServiceConfig {
+    pub supervisor: Supervisor,
+    pub dpty_program: std::path::PathBuf,
+    /// Explicit registered recipe; never a replacement for the machine loadout.
+    pub dpty_recipe: Option<String>,
+    /// Recipe tagged spqx-service whose resume policy enable/disable may edit.
+    pub dpty_recipe_file: Option<std::path::PathBuf>,
+}
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            supervisor: Supervisor::Standalone,
+            dpty_program: "dpty".into(),
+            dpty_recipe: None,
+            dpty_recipe_file: None,
+        }
+    }
+}
+
+/// Warm-worker policy; never changes model precision, sampling or conditioning.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WarmConfig {
+    pub enabled: bool,
+    /// Release the model after this many idle seconds (1–3600).
+    pub idle_seconds: u64,
+    /// Bound local IPC waits; a failed/partial request is never automatically replayed.
+    pub timeout_seconds: u64,
+}
+impl Default for WarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: cfg!(unix),
+            idle_seconds: 300,
+            timeout_seconds: 600,
+        }
+    }
+}
+impl WarmConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=3600).contains(&self.idle_seconds) || !(1..=3600).contains(&self.timeout_seconds) {
+            anyhow::bail!("warm idle_seconds and timeout_seconds must be in 1..=3600");
+        }
+        Ok(())
     }
 }
 

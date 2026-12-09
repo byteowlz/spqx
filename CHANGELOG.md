@@ -1,65 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
-- Preserve the macOS deployment target when linking the final MLX Metal library, not only when compiling its shaders. This prevents newer SDKs from producing an archive rejected by older supported macOS versions. Model-free tests cover the pinned build-recipe patch, idempotence and unexpected-recipe rejection.
+- Run Qwen3-TTS locally using MLX on Apple Silicon or GGML on supported CPU and CUDA platforms. Release bundles include the matching runtime, not model weights or voice references.
+- Fetch revision- and SHA-256-pinned model profiles on first use, or provision them explicitly with `spqx models download`. Offline mode does not fetch models.
+- Freeze and replay full in-context voice conditioning with explicit engine compatibility checks. Use `spqx design` to generate new voices from descriptions on supported models.
+- Reuse a prepared voice with the optional Unix local service; use `--cold` to bypass it. Framed workers support negotiated v2 requests while retaining legacy framing.
+- Run seeded JSONL jobs with `spqx batch` and durable resume receipts. This release processes one item at a time; it does not support concurrent batch decoding.
+- Edit and export saved speech projects with `spqx project`, including immutable takes, undo/redo and PCM WAV export. An editor GUI is not included.
 
-- Enable ARM SHA-256 acceleration for model and conditioning checksums. Cached-model verification retains full size/hash checks; x86 builds keep their existing feature selection. This reduces verification work, not model loading or synthesis latency.
-
-- Add MLX frozen full-ICL export and reload with strict model/encoder/codec scope, explicit checked code-layout conversion and seeded replay. Add portable selected-original source packages and explicit per-engine conversion; preview and explicitly attach engine-specific versions under one named identity. `lab list` reports each reference's conditioning scope. One Apple Silicon MLX replay and MLX/GGML-CPU named-reuse fixture passed; human fidelity and broader platform coverage remain open.
-
-- Reject VoiceDesign candidates that reach EOS only after a sustained near-silent tail, rather than saving a likely collapsed generation as successful. The conservative check does not establish transcript completeness.
-
-- Add `just install-all` to install the CLI and worker with automatic accelerator selection and the matching MLX library or pinned GGML runtime. Models remain downloaded on demand.
-
-- Stream `spqx design` candidates through the same live player as `say`; use `--no-play` for headless WAV generation. Playback can include rejected attempts; only complete validated candidates are saved. `--out` is optional when playback is enabled.
-
-- Show per-file bytes, transfer rate and ETA for model downloads on interactive stderr; redirected output retains concise download messages and JSON stdout stays clean. Verified atomic download behavior is unchanged.
-
-- Add a read-only two-take comparison workspace with explicit mechanism, transcript and instruction disclosure, exclusive playback and swap. Notes are transient and can be copied; no review, inference, or enrollment is implied. Operator-provided `compare-data.json` names existing listening assets, without modifying their source or prior reviews.
-
-- Show exact receipt-bound character prompts in the audition reviewer. Validate completed design/text/output custody before displaying instructions as escaped text; retain old audio, vectors, review format and saved decisions. Document why speaker-only reuse loses expressive conditioning and the bounded fidelity/edit-response experiment still needed.
-
-- Extend the audition reviewer with operator-configured bank selection and separately hash-bound original-design comparison. Bank-qualified state/save/media URLs preserve previous reviews even when candidate IDs repeat. Reviewing stays bound to the editable/Base audition; original-source playback disables Save and keeps its draft. No generation, semantic labels or enrollment is triggered by these controls. Add isolated cross-bank/source-media and browser safety tests.
-
-- Add a separate exact-audition web curation surface at `/curation` within the existing Voice Lab listener: individual playback, keep/reject/unsure, optional notes and explicit Save. API/CLI share atomic revisioned files, exact audio/vector custody, safe retry/reload and prior-revision recovery. No inferred midpoint scores, mandatory traits, generation, enrollment or changes to the existing rating bank. Retain the workbench anatomy with source-pinned neutral material; browser evidence is not native or appearance approval. See `demos/voice-lab/CURATION.md`.
-
-- Execute the isolated GPUI/Objective-C synthetic handoff probe in an ad-hoc hardened macOS bundle with strict signature verification and no extra entitlements. Document its receipt and reproduction separately from unproved OS Services routing, Developer ID/notarization, signed MLX product packaging and cross-platform GUI execution.
-
-- Correct VoiceDesign's manual checkpoint configuration to `model.design_path` and distinguish historical warm development timings from cold/final-source proof. Record the fresh exact-source MLX rerun honestly: first EOS/replay/interruption checks passed, second seeded text hit the cap unsaved, whole acceptance remains open. The private output leaf must not already exist.
-
-- Honor `SPQX_ACCEL` defaults and explicit command overrides in developer recipes; retain CUDA architecture overrides, keep `cargo install` outputs for metallib staging, reject ambiguous incompatible metallibs instead of mtime guessing, and validate supplied GGML runtimes before replacing commands. Add model-free fake-tool routing/install/staging regressions.
-
-- Add blind manual voice-calibration ratings to the experimental Voice Lab: six traits, voice presentation and age band as discrete judgements with an explicit Unclear (never a slider), separate naturalness/flags/notes, exact audition bindings, explicit atomic saves, stale-tab protection and idempotent retries. Optional `rating_bank` config; existing native preview/save behavior and keyless Host/Origin policy retained. Ratings saved before the categories existed stay valid and byte-identical, load as `categories_pending`, and are rewritten only when a person explicitly completes them; earlier scores and naturalness are never defaulted. Private100-candidate vector-only bank technically verified; semantic controls, human acoustic acceptance and retro-console work remain unqualified. See `docs/voice-calibration.md`.
-
-- Add explicit native full-ICL freezing: speaker vector plus checksummed original reference codes/text, distinct from unchanged vector-only v1. `lab extract --full-icl` and `lab preview --icl` retain context without a source-WAV runtime dependency; optional same-scope speaker/PCA overrides leave context intact. Bundle v2/canonical consumption fail closed for incompatible or legacy readers. Exact native original/frozen/fresh-CLI replay and interruption/recovery tests passed for one greedy fixture; human accent/PCA qualification and live Lab integration remain separate. See `docs/frozen-icl.md` and ADR 0003.
-
-- Add engine/artifact-scoped frozen TTS conditioning and genuine centered-SVD PCA fitting with residual-preserving offsets. Keep exact audition WAV/text, effective vectors and reopenable PCA banks; fail on incompatible scope instead of normalizing, re-encoding or substituting engines. Add `spqx lab` extraction/fitting/preview/inspection/schema/explicit canonical-save operations and `say --voice-id` consumption through the existing voqx registry. Canonical saves are synthesis-only and retry-idempotent; existing named voices remain supported.
-- Extend the experimental Voice Lab's existing sliders/A-B flow with standalone effective-vector capture, lossless native numeric archives, explicit native GGML provider and reusable-voice Save. Preserve the user-directed keyless Host/Origin/resource/quota guards and old draft audio. Native previews are bounded cold native processes, not a second warm SDK service; MLX frozen-input/VoiceDesign runtime and persistent warm editing remain separate work. Existing exploratory styling is retained; no production visual selection is implied. See `docs/frozen-voices.md` and ADR 0002.
-
-- Add a repo-wide `justfile` with an explicit accelerator choice instead of scattered per-engine build commands: `just accel|build|build-release|install|check-selected|clippy|test [accel]` resolve `auto`, `mlx`, `cpu`, `cuda`, `vulkan`, `metal` or `tch` through `scripts/accel-env.sh` (`auto` is MLX on Apple Silicon, CUDA when an NVIDIA device is present, otherwise CPU; an unavailable request fails instead of building another engine). Add `just install-mlx|cuda|cpu|tch`, `just metallib`, `just run`, `just docs`, `just fmt-check`, `just verify-bundle`, `just clean-all` and a `default` recipe that lists them. `just install mlx` now also stages the exact compiled `mlx.metallib` beside the installed executables (`scripts/stage-metallib.sh`), and GGML installs copy `SPQX_RUNTIME/lib` into `<cargo-bin>/lib` (`scripts/install-dir.sh`). Portable and bundle contracts are unchanged: `check-portable`, `test-portable`, `test-native-cpu`, `test-native-design`, `build-portable`, `runtime`, `runtime-windows-cpu`, `test-package` and `bundle` keep their names and behavior, and `bundle` remains the only supported distribution path.
-
-- `spqx design` rejects a candidate that misses EOS or is silent; an unseeded run tries at most three recorded random seeds and reports the seed used and rejected seeds. An explicit seed stays a single deterministic attempt.
-- Select automatic model downloads by operation as well as engine: `design` acquires the pinned 1.7B VoiceDesign checkpoint and codec for its engine instead of requiring manual local paths or selecting Base weights. Add `models download --purpose clone|design` and a separate `model.design_path`; cloning settings never select design weights. Preserve explicit-path and offline behavior.
-
-- Automatically fetch missing revision/SHA256-pinned GGML or MLX model profiles on CLI first use; add `spqx models download`, offline controls and configurable cache selection. Serialize concurrent downloads and atomically commit only verified files. No hosted inference, voice downloads or weights embedded in runtime releases.
-- Compile CUDA candidate kernels for both SM86 (RTX3070) and SM89 (RTX4090). Verify the complete CUDA12 bundle on an RTX3070, including cold automatic model acquisition, English/German PCM, cancellation/fencing and recovery.
-- Add native MLX description-to-new-voice generation on the shared prepared-session boundary: official description/role/codec prompt without a speaker position, streaming target-text input, per-request seeded sampling keys, the checkpoint's 1.05 penalty and a fresh vocoder state. Reject non-`voice_design` checkpoints before loading weights. Actual German candidates with EOS/cancel/cap/recovery/seed-replay proof.
-- Add native description-to-new-voice generation through `synthesis::Session::load_voice_design` and `spqx design`, using the existing pinned GGML engine. Validate the loaded VoiceDesign checkpoint, omit all reference/preset conditioning, expose seed/recipe timing metadata and reject incomplete/silent candidates without overwriting saved WAVs. Actual Linux CUDA German synthesis and cancellation/cap/recovery passed; other-device VoiceDesign, framed-worker startup, Voice Lab integration and registry promotion remain separate. Replace the legacy VoiceDesign zero-PCM placeholder with an explicit unsupported error. See `docs/voice-design.md`.
-
-
-- Add a shared prepared synthesis session and a pinned GGML/libqwen whole-pipeline engine behind the CLI and existing worker protocol; keep MLX on Apple Silicon.
-- Add explicit engine/device/codec/runtime-library config and flags, fail closed for unavailable requested devices, and cache GGML reference conditioning across requests.
-- Make portable-only builds independent of MLX/libtorch/playback. Restrict effective MLX compilation to Apple Silicon; add cross-platform CRT framing and Windows stdout-handle synchronization.
-- Honor cancellation of native final partial audio chunks, including after EOS; check late cancellation before flushing worker buffers.
-- Bound CLI synthesis to 1,536 frames, propagate resampling failures, and treat truncated output as failure. Legacy tensor diagnostics/examples now require `legacy-tools` with their native engine feature.
-- Add model-free platform CI, protocol/config/stdout regressions, a pinned native-runtime build helper, and qualification notes in `docs/portable-engines.md`. Linux CUDA/CPU, Windows x64 CPU and actual integrated MLX English/German worker checks passed.
-
-- Verify Windows x64 CPU English/German synthesis, CLI JSON/WAV, cancellation/fencing and malformed-input recovery; add an opt-in cross-platform native-worker test and a Windows CPU build recipe. CPU-only VM results are functional proof, not real-time performance or playback qualification.
-
-- Add complete-bundle builders, relocation-test overrides, integrity manifests, installers and original dependency sources/notices. Release builds omit legacy encoding/API dependencies; the core library keeps them behind its default `legacy-api` compatibility feature. Include the exact MLX metallib rather than depending on the build tree. Models/recordings remain separate and are never implicitly installed.
-
-- Validate ELF/PE/Mach-O architecture before labeling binaries, pin the hosted MLX build to an ARM64 runner, and reject dirty native checkouts rather than publishing mismatched corresponding sources.
-- Normalize ZIP timestamps for vendor files predating 1980, reject unrecorded bundle files, and resolve installed Linux command symlinks before finding sidecar libraries. Cover these with model-free packaging/installer regressions.
-
-Migration: standalone `--device` now defaults to `auto` and is honored rather than ignored. Existing MLX deployments that explicitly passed a CUDA compatibility value must select auto/Metal instead. Release candidates now have explicit macOS MLX, Linux CPU/CUDA12-SM89 and Windows x64 CPU layouts; untested platforms and broader quality/playback are not implied.
+The standalone worker now honors explicit device selections. Use `auto` or Metal for MLX on Apple Silicon rather than a legacy CUDA placeholder. See [Portable engines](docs/portable-engines.md) for platform scope and [Worker protocol](docs/worker-protocol.md) for compatibility.

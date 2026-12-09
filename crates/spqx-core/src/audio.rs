@@ -226,7 +226,7 @@ fn decode_with_symphonia(path: &str) -> Result<(Vec<f32>, u32)> {
                 )))
             }
         };
-        let spec = decoded.spec().clone();
+        let spec = *decoded.spec();
         let mut buf = SampleBuffer::<f32>::new(decoded.frames() as u64, spec);
         buf.copy_interleaved_ref(decoded);
         interleaved.extend_from_slice(buf.samples());

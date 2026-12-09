@@ -14,9 +14,21 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+mod exit;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod voices;
+use protocol::{read_frame, Frame, Speak};
 use std::thread;
 use std::time::Instant;
+pub use voices::VoiceRegistry;
+use voices::{Reference, VoiceBank};
 
 use anyhow::Result;
 use serde_json::json;
@@ -32,6 +44,10 @@ pub const WORKER_INPUT_SPEAK: u8 = 1;
 pub const WORKER_INPUT_CANCEL: u8 = 2;
 /// Input frame requesting worker shutdown.
 pub const WORKER_INPUT_SHUTDOWN: u8 = 3;
+/// Version-2 JSON speak with optional per-request voice and language.
+pub const WORKER_INPUT_SPEAK_V2: u8 = 4;
+/// Request capabilities without generating speech (empty payload).
+pub const WORKER_INPUT_CAPABILITIES: u8 = 5;
 /// Model/reference initialization completed.
 pub const WORKER_OUTPUT_READY: u8 = 1;
 /// Output stream sample rate announcement.
@@ -42,6 +58,8 @@ pub const WORKER_OUTPUT_AUDIO_CHUNK: u8 = 3;
 pub const WORKER_OUTPUT_AUDIO_DONE: u8 = 4;
 /// Terminal request or startup error.
 pub const WORKER_OUTPUT_ERROR: u8 = 5;
+/// JSON capabilities response to an explicit query.
+pub const WORKER_OUTPUT_CAPABILITIES: u8 = 6;
 
 /// Everything needed to build a worker. Resolved by the caller (binary or CLI)
 /// from flags/config — no config-file reading happens here.
@@ -69,18 +87,12 @@ pub struct WorkerConfig {
     pub streaming_chunk_size: usize,
 }
 
-struct Frame {
-    frame_type: u8,
-    request_id: u32,
-    payload: Vec<u8>,
+struct BinaryWriter<W: Write = crate::stdio::Descriptor> {
+    inner: W,
 }
 
-struct BinaryWriter {
-    inner: crate::stdio::Descriptor,
-}
-
-impl BinaryWriter {
-    fn new(inner: crate::stdio::Descriptor) -> Self {
+impl<W: Write> BinaryWriter<W> {
+    fn new(inner: W) -> Self {
         Self { inner }
     }
 
@@ -99,7 +111,7 @@ impl BinaryWriter {
 
 struct Worker {
     model_name: String,
-    engine: crate::synthesis::Session,
+    voices: VoiceBank<crate::synthesis::Session>,
     temperature: f64,
     top_k: i64,
     max_new_tokens: i64,
@@ -109,8 +121,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn load(config: &WorkerConfig, options: &crate::synthesis::EngineOptions) -> Result<Self> {
-        let engine = crate::synthesis::Session::load(
+    fn load(
+        config: &WorkerConfig,
+        options: &crate::synthesis::EngineOptions,
+        registry: Option<VoiceRegistry>,
+    ) -> Result<Self> {
+        let reference = Reference::snapshot(config.ref_audio.clone(), config.ref_text.clone())?;
+        let load = if registry.is_some() {
+            crate::synthesis::Session::load_voice_bank
+        } else {
+            crate::synthesis::Session::load
+        };
+        let engine = load(
             &config.model_path,
             &config.ref_audio,
             &config.ref_text,
@@ -119,7 +141,7 @@ impl Worker {
         )?;
         Ok(Self {
             model_name: config.model_path.display().to_string(),
-            engine,
+            voices: VoiceBank::new(engine, reference, &config.language, registry)?,
             temperature: config.temperature,
             top_k: config.top_k,
             max_new_tokens: config.max_new_tokens,
@@ -129,21 +151,61 @@ impl Worker {
         })
     }
 
+    fn capabilities(&self) -> serde_json::Value {
+        let reusable = self.voices.base().supports_voice_reuse();
+        json!({"protocol":"spqx-worker","versions":[1,2],"speak_v2_type":WORKER_INPUT_SPEAK_V2,
+            "per_request_voice":reusable && self.voices.has_registry(),"per_request_language":reusable,
+            "voice_cache_capacity":self.voices.capacity(),"pinned_default":true})
+    }
+    fn prepare_request(&mut self, frame: &Frame) -> Result<PreparedRequest> {
+        let started = Instant::now();
+        let request = Speak::parse(frame.frame_type, &frame.payload)?;
+        let before_preparation = Instant::now();
+        let selected = self.voices.select(
+            request.voice.as_deref(),
+            request.language.as_deref(),
+            self.voices.base().supports_voice_reuse(),
+            |base, reference, language, same_source| {
+                if same_source {
+                    base.prepare_language(language)
+                } else {
+                    base.prepare_reference(&reference.wav, &reference.text, language)
+                }
+            },
+        )?;
+        let timing = RequestTiming {
+            started,
+            prepare_s: before_preparation.elapsed().as_secs_f64(),
+            cache_hit: selected.cache_hit,
+            voice_changed: selected.voice_changed,
+        };
+        Ok(PreparedRequest {
+            text: request.text,
+            selected,
+            timing,
+        })
+    }
     fn handle_speak(
-        &self,
-        request_id: u32,
-        payload: &[u8],
-        writer: &mut BinaryWriter,
+        &mut self,
+        frame: &Frame,
+        writer: &mut BinaryWriter<impl Write + Send>,
         cancelled: &Arc<Mutex<HashSet<u32>>>,
+        shutdown: &AtomicBool,
     ) -> Result<()> {
-        if take_cancelled(cancelled, request_id) {
+        let request_id = frame.request_id;
+        if take_cancelled_or_shutdown(cancelled, shutdown, request_id) {
             writer.write_frame(WORKER_OUTPUT_AUDIO_DONE, request_id, &[])?;
             return Ok(());
         }
 
-        let text = std::str::from_utf8(payload)?.trim();
-        if text.is_empty() {
-            anyhow::bail!("empty text");
+        let PreparedRequest {
+            text,
+            selected,
+            timing,
+        } = self.prepare_request(frame)?;
+        if take_cancelled_or_shutdown(cancelled, shutdown, request_id) {
+            writer.write_frame(WORKER_OUTPUT_AUDIO_DONE, request_id, &[])?;
+            return Ok(());
         }
 
         writer.write_frame(
@@ -154,7 +216,7 @@ impl Worker {
 
         log_json(json!({
             "type": "ready",
-            "backend": self.engine.backend_name(),
+            "backend": selected.session.backend_name(),
             "model": self.model_name,
             "modelType": "base",
             "chunkSize": self.streaming_chunk_size,
@@ -166,6 +228,7 @@ impl Worker {
 
         let started = Instant::now();
         let mut streamer = PcmStreamer::new(self.output_sample_rate, self.blocksize);
+        streamer.timing = Some(timing);
         let mut ttfa_logged = false;
         let mut stream_error: Option<anyhow::Error> = None;
 
@@ -175,11 +238,11 @@ impl Worker {
             max_new_tokens: self.max_new_tokens,
             chunk_size: self.streaming_chunk_size,
         };
-        let stop = self.engine.synthesize(
-            text,
+        let stop = selected.session.synthesize(
+            &text,
             &sampling,
             |samples, sample_rate| {
-                if take_cancelled(cancelled, request_id) {
+                if take_cancelled_or_shutdown(cancelled, shutdown, request_id) {
                     return false;
                 }
                 let gated;
@@ -206,23 +269,19 @@ impl Worker {
                 }
                 true
             },
-            || {
-                cancelled
-                    .lock()
-                    .map(|set| set.contains(&request_id))
-                    .unwrap_or(true)
-            },
+            || cancellation_requested(cancelled, shutdown, request_id),
         )?;
         if let Some(error) = stream_error {
             return Err(error);
         }
         // Also honor cancellation arriving after the engine's last callback.
-        let stop = stop.after_callback(!take_cancelled(cancelled, request_id));
+        let stop =
+            stop.after_callback(!take_cancelled_or_shutdown(cancelled, shutdown, request_id));
         if stop == Stop::Cancelled {
             log_json(json!({ "type": "request_cancelled", "id": request_id }));
             writer.write_frame(WORKER_OUTPUT_AUDIO_DONE, request_id, &[])?;
             clear_cancelled(cancelled, request_id);
-            self.engine.clear_cache();
+            selected.session.clear_cache();
             return Ok(());
         }
         streamer.finish(request_id, writer)?;
@@ -240,7 +299,7 @@ impl Worker {
             "label": "voice_clone_rust"
         }));
         clear_cancelled(cancelled, request_id);
-        self.engine.clear_cache();
+        selected.session.clear_cache();
 
         // The audio is already streamed, so this cannot un-send it — but the
         // caller must not treat a truncated or collapsed utterance as a
@@ -256,7 +315,19 @@ impl Worker {
     }
 }
 
+struct PreparedRequest {
+    text: String,
+    selected: voices::Selected<crate::synthesis::Session>,
+    timing: RequestTiming,
+}
+struct RequestTiming {
+    started: Instant,
+    prepare_s: f64,
+    cache_hit: bool,
+    voice_changed: bool,
+}
 struct PcmStreamer {
+    timing: Option<RequestTiming>,
     output_sample_rate: u32,
     blocksize: usize,
     found_speech: bool,
@@ -274,6 +345,7 @@ impl PcmStreamer {
 
     fn new(output_sample_rate: u32, blocksize: usize) -> Self {
         Self {
+            timing: None,
             output_sample_rate,
             blocksize,
             found_speech: false,
@@ -305,7 +377,7 @@ impl PcmStreamer {
         samples: &[f32],
         sample_rate: u32,
         request_id: u32,
-        writer: &mut BinaryWriter,
+        writer: &mut BinaryWriter<impl Write + Send>,
     ) -> Result<()> {
         let samples = if sample_rate == self.output_sample_rate {
             samples.to_vec()
@@ -341,22 +413,39 @@ impl PcmStreamer {
         let complete = (pcm.len() / self.blocksize) * self.blocksize;
         for chunk in pcm[..complete].chunks(self.blocksize) {
             self.audio_samples += chunk.len();
-            self.remember_tail(chunk);
-            writer.write_frame(WORKER_OUTPUT_AUDIO_CHUNK, request_id, &i16_bytes(chunk))?;
+            self.write_chunk(request_id, chunk, writer)?;
         }
         self.leftover = pcm[complete..].to_vec();
         Ok(())
     }
 
-    fn finish(&mut self, request_id: u32, writer: &mut BinaryWriter) -> Result<()> {
+    fn finish(
+        &mut self,
+        request_id: u32,
+        writer: &mut BinaryWriter<impl Write + Send>,
+    ) -> Result<()> {
         if self.leftover.is_empty() {
             return Ok(());
         }
         self.audio_samples += self.leftover.len();
         let mut chunk = std::mem::take(&mut self.leftover);
         chunk.resize(self.blocksize, 0);
-        self.remember_tail(&chunk);
-        writer.write_frame(WORKER_OUTPUT_AUDIO_CHUNK, request_id, &i16_bytes(&chunk))?;
+        self.write_chunk(request_id, &chunk, writer)
+    }
+    fn write_chunk(
+        &mut self,
+        request_id: u32,
+        chunk: &[i16],
+        writer: &mut BinaryWriter<impl Write + Send>,
+    ) -> Result<()> {
+        self.remember_tail(chunk);
+        writer.write_frame(WORKER_OUTPUT_AUDIO_CHUNK, request_id, &i16_bytes(chunk))?;
+        if let Some(timing) = self.timing.take() {
+            log_json(
+                json!({"type":"first_pcm","id":request_id,"seconds":timing.started.elapsed().as_secs_f64(),
+                "prepareSeconds":timing.prepare_s,"voiceCacheHit":timing.cache_hit,"voiceSwitch":timing.voice_changed}),
+            );
+        }
         Ok(())
     }
 }
@@ -370,14 +459,25 @@ pub fn run_stdio(config: WorkerConfig) -> Result<()> {
 
 /// Run the unchanged frame protocol using an explicitly selected engine.
 pub fn run_stdio_with_engine(config: WorkerConfig, options: EngineOptions) -> Result<()> {
-    let mut writer = BinaryWriter::new(crate::stdio::framed_stdout()?);
-    match Worker::load(&config, &options) {
-        Ok(worker) => serve(worker, &mut writer),
-        Err(error) => {
-            let _ = writer.write_frame(WORKER_OUTPUT_ERROR, 0, error.to_string().as_bytes());
-            Err(error)
+    run_stdio_with_voices(config, options, None)
+}
+
+/// Run the compatible worker with an optional read-only registry and conditioning LRU.
+pub fn run_stdio_with_voices(
+    config: WorkerConfig,
+    options: EngineOptions,
+    registry: Option<VoiceRegistry>,
+) -> Result<()> {
+    exit::run(|| {
+        let mut writer = BinaryWriter::new(crate::stdio::framed_stdout()?);
+        match Worker::load(&config, &options, registry) {
+            Ok(worker) => serve(worker, &mut writer),
+            Err(error) => {
+                let _ = writer.write_frame(WORKER_OUTPUT_ERROR, 0, error.to_string().as_bytes());
+                Err(error.context("worker startup failed"))
+            }
         }
-    }
+    })
 }
 
 /// One-shot synthesis using the default engine policy.
@@ -393,7 +493,7 @@ pub fn generate_to_wav_with_engine(
     output: &Path,
 ) -> Result<()> {
     let _stdout_guard = crate::stdio::StdoutGuard::new()?;
-    let worker = Worker::load(config, options)?;
+    let worker = Worker::load(config, options, None)?;
     let sampling = Sampling {
         temperature: config.temperature,
         top_k: config.top_k,
@@ -402,7 +502,7 @@ pub fn generate_to_wav_with_engine(
     };
     let mut audio = Vec::new();
     let mut sample_rate = 24000;
-    let stop = worker.engine.synthesize(
+    let stop = worker.voices.base().synthesize(
         text,
         &sampling,
         |samples, rate| {
@@ -424,49 +524,104 @@ pub fn generate_to_wav_with_engine(
     Ok(())
 }
 
-fn serve(worker: Worker, writer: &mut BinaryWriter) -> Result<()> {
-    let (sender, receiver) = mpsc::channel::<Frame>();
-    let cancelled = Arc::new(Mutex::new(HashSet::<u32>::new()));
-    let reader_cancelled = Arc::clone(&cancelled);
-
-    thread::spawn(move || {
-        let mut stdin = io::stdin().lock();
-        loop {
-            let frame = match read_frame(&mut stdin) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => shutdown_frame(),
-                Err(error) => {
-                    eprintln!("worker frame read error: {error}");
-                    shutdown_frame()
-                }
-            };
-            if frame.frame_type == WORKER_INPUT_CANCEL {
-                if let Ok(mut set) = reader_cancelled.lock() {
-                    set.insert(frame.request_id);
-                }
-                continue;
-            }
-            let shutdown = frame.frame_type == WORKER_INPUT_SHUTDOWN;
-            if sender.send(frame).is_err() || shutdown {
+enum ReaderEvent {
+    Frame(Frame),
+    Exit {
+        reason: &'static str,
+        error: Option<anyhow::Error>,
+    },
+}
+fn receive_requests(
+    reader: &mut impl Read,
+    sender: mpsc::Sender<ReaderEvent>,
+    cancelled: Arc<Mutex<HashSet<u32>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    loop {
+        let frame = match read_frame(reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                let _ = sender.send(ReaderEvent::Exit {
+                    reason: "stdin_eof",
+                    error: None,
+                });
                 break;
             }
+            Err(error) => {
+                shutdown.store(true, Ordering::Release);
+                let _ = sender.send(ReaderEvent::Exit {
+                    reason: "input_error",
+                    error: Some(error),
+                });
+                break;
+            }
+        };
+        if frame.frame_type == WORKER_INPUT_CANCEL {
+            if let Ok(mut set) = cancelled.lock() {
+                set.insert(frame.request_id);
+            }
+            continue;
         }
+        if frame.frame_type == WORKER_INPUT_SHUTDOWN {
+            shutdown.store(true, Ordering::Release);
+            let _ = sender.send(ReaderEvent::Exit {
+                reason: "shutdown_frame",
+                error: None,
+            });
+            break;
+        }
+        if sender.send(ReaderEvent::Frame(frame)).is_err() {
+            break;
+        }
+    }
+}
+fn serve(mut worker: Worker, writer: &mut BinaryWriter<impl Write + Send>) -> Result<&'static str> {
+    let (sender, receiver) = mpsc::channel();
+    let cancelled = Arc::new(Mutex::new(HashSet::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reader_cancelled = Arc::clone(&cancelled);
+    let reader_shutdown = Arc::clone(&shutdown);
+    thread::spawn(move || {
+        receive_requests(
+            &mut io::stdin().lock(),
+            sender,
+            reader_cancelled,
+            reader_shutdown,
+        )
     });
-
     writer.write_frame(WORKER_OUTPUT_READY, 0, &[])?;
-    log_json(json!({
-        "type": "server_ready",
-        "backend": worker.engine.backend_name(),
-        "model": worker.model_name
-    }));
-
-    while let Ok(frame) = receiver.recv() {
-        match frame.frame_type {
-            WORKER_INPUT_SHUTDOWN => break,
-            WORKER_INPUT_SPEAK => {
-                if let Err(error) =
-                    worker.handle_speak(frame.request_id, &frame.payload, writer, &cancelled)
-                {
+    log_json(
+        json!({"type":"server_ready","backend":worker.voices.base().backend_name(),"model":worker.model_name}),
+    );
+    loop {
+        match receiver
+            .recv()
+            .map_err(|_| anyhow::anyhow!("worker input thread disconnected unexpectedly"))?
+        {
+            ReaderEvent::Exit {
+                reason,
+                error: None,
+            } => return Ok(reason),
+            ReaderEvent::Exit {
+                reason,
+                error: Some(error),
+            } => return Err(error.context(reason)),
+            ReaderEvent::Frame(frame) => {
+                let result = match frame.frame_type {
+                    WORKER_INPUT_SPEAK | WORKER_INPUT_SPEAK_V2 => {
+                        worker.handle_speak(&frame, writer, &cancelled, &shutdown)
+                    }
+                    WORKER_INPUT_CAPABILITIES => writer.write_frame(
+                        WORKER_OUTPUT_CAPABILITIES,
+                        frame.request_id,
+                        &serde_json::to_vec(&worker.capabilities())?,
+                    ),
+                    other => Err(anyhow::anyhow!("unknown frame type {other}")),
+                };
+                if let Err(error) = result {
+                    log_json(
+                        json!({"type":"request_error","id":frame.request_id,"error":error.to_string()}),
+                    );
                     writer.write_frame(
                         WORKER_OUTPUT_ERROR,
                         frame.request_id,
@@ -475,55 +630,8 @@ fn serve(worker: Worker, writer: &mut BinaryWriter) -> Result<()> {
                     clear_cancelled(&cancelled, frame.request_id);
                 }
             }
-            other => {
-                writer.write_frame(
-                    WORKER_OUTPUT_ERROR,
-                    frame.request_id,
-                    format!("unknown frame type {other}").as_bytes(),
-                )?;
-            }
         }
     }
-    Ok(())
-}
-
-fn shutdown_frame() -> Frame {
-    Frame {
-        frame_type: WORKER_INPUT_SHUTDOWN,
-        request_id: 0,
-        payload: Vec::new(),
-    }
-}
-
-fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Frame>> {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    if !read_exact(reader, &mut header)? {
-        return Ok(None);
-    }
-    let frame_type = header[0];
-    let request_id = u32::from_le_bytes(header[1..5].try_into()?);
-    let payload_len = u32::from_le_bytes(header[5..9].try_into()?) as usize;
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 && !read_exact(reader, &mut payload)? {
-        return Ok(None);
-    }
-    Ok(Some(Frame {
-        frame_type,
-        request_id,
-        payload,
-    }))
-}
-
-fn read_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<bool> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        let read = reader.read(&mut buffer[offset..])?;
-        if read == 0 {
-            return Ok(false);
-        }
-        offset += read;
-    }
-    Ok(true)
 }
 
 fn path_str(path: &Path) -> Result<&str> {
@@ -546,6 +654,24 @@ fn i16_bytes(samples: &[i16]) -> Vec<u8> {
     bytes
 }
 
+fn cancellation_requested(
+    cancelled: &Arc<Mutex<HashSet<u32>>>,
+    shutdown: &AtomicBool,
+    id: u32,
+) -> bool {
+    shutdown.load(Ordering::Acquire)
+        || cancelled
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(true)
+}
+fn take_cancelled_or_shutdown(
+    cancelled: &Arc<Mutex<HashSet<u32>>>,
+    shutdown: &AtomicBool,
+    id: u32,
+) -> bool {
+    shutdown.load(Ordering::Acquire) || take_cancelled(cancelled, id)
+}
 fn take_cancelled(cancelled: &Arc<Mutex<HashSet<u32>>>, request_id: u32) -> bool {
     cancelled
         .lock()

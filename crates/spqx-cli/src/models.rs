@@ -150,6 +150,36 @@ fn select_profile<'a>(
     Ok(Some(profile))
 }
 
+/// Filesystem identities for invalidating a resident session, never an integrity check.
+#[cfg(unix)]
+pub(crate) fn reuse_inputs(config: &Config) -> Result<Vec<PathBuf>> {
+    if let Some(path) = &config.model.path {
+        return Ok(vec![expand(path)]);
+    }
+    let catalog = profiles()?;
+    let cache = cache_root(config)?;
+    if let Some(profile) = select_profile(
+        &catalog,
+        &config.model.id,
+        config.engine.backend,
+        Purpose::Clone,
+    )? {
+        let snapshot = cache
+            .join(format!("models--{}", profile.repo.replace('/', "--")))
+            .join("snapshots")
+            .join(&profile.revision);
+        profile
+            .files
+            .iter()
+            .map(|asset| asset_path(&snapshot, asset))
+            .collect()
+    } else {
+        Ok(vec![custom_snapshot(&cache, &config.model.id).context(
+            "no cached custom model; configure model.path or prefetch a pinned model",
+        )?])
+    }
+}
+
 fn default_backend() -> spqx_core::synthesis::Backend {
     if cfg!(all(
         target_os = "macos",

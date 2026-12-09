@@ -2896,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "spqx-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2905,6 +2905,7 @@ dependencies = [
  "fs2",
  "hound",
  "indicatif",
+ "libc",
  "log",
  "rodio",
  "schemars 0.8.22",
@@ -2912,15 +2913,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "spqx-core",
+ "spqx-project",
  "tempfile",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "ureq",
  "voqx-core",
 ]
 
 [[package]]
 name = "spqx-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2952,6 +2955,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "spqx-project"
+version = "0.4.0"
+dependencies = [
+ "fs2",
+ "hound",
+ "libc",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

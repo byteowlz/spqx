@@ -30,6 +30,9 @@ pub struct ServeArgs {
     /// Output chunk size in samples.
     #[arg(long, default_value_t = 2048)]
     pub blocksize: usize,
+    /// Additional prepared voice/language entries (0 disables the LRU; maximum 64).
+    #[arg(long,default_value_t=8,value_parser=clap::value_parser!(u8).range(0..=64))]
+    pub voice_cache_size: u8,
 }
 
 pub fn run(args: ServeArgs, common: &CommonOpts) -> Result<()> {
@@ -58,6 +61,13 @@ pub fn run(args: ServeArgs, common: &CommonOpts) -> Result<()> {
         streaming_chunk_size: 4,
     };
 
-    worker::run_stdio_with_engine(worker_config, config.engine.clone())
-        .context("running the spqx worker")
+    worker::run_stdio_with_voices(
+        worker_config,
+        config.engine.clone(),
+        Some(worker::VoiceRegistry {
+            directory: engine::voices_dir(&config)?,
+            capacity: usize::from(args.voice_cache_size),
+        }),
+    )
+    .context("running the spqx worker")
 }

@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::paths;
 
 /// A resolved reference voice (audio + transcript) for ICL cloning.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Reference {
     pub wav: PathBuf,
     pub text: String,
@@ -89,8 +90,17 @@ pub fn voices_dir(config: &Config) -> Result<PathBuf> {
 }
 
 /// Timing/summary of one synthesis run.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SynthStats {
-    pub backend: &'static str,
+    pub backend: String,
+    #[serde(default)]
+    pub model_resolve_s: f64,
+    #[serde(default)]
+    pub prepare_s: f64,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default)]
+    pub request_ttfa_s: f64,
     pub ttfa_s: f64,
     pub wall_s: f64,
     pub audio_s: f64,
@@ -113,29 +123,53 @@ pub fn synthesize_streaming(
     // and piped output stay clean; it still reaches a human via stderr.
     let _stdout_guard = spqx_core::stdio::StdoutGuard::new()?;
 
+    let started = std::time::Instant::now();
+    let model = resolve_model_dir(config)?;
+    let model_resolve_s = started.elapsed().as_secs_f64();
+    let prepared = std::time::Instant::now();
+    let session = prepare_session(config, reference, &model)?;
+    let prepare_s = prepared.elapsed().as_secs_f64();
+    let mut stats = stream_session(
+        config,
+        &session,
+        text,
+        reference.frozen.is_none(),
+        on_chunk,
+        || false,
+    )?;
+    stats.model_resolve_s = model_resolve_s;
+    stats.prepare_s = prepare_s;
+    stats.request_ttfa_s = model_resolve_s + prepare_s + stats.ttfa_s;
+    Ok(stats)
+}
+
+/// Prepare once from an already resolved model; warm and cold paths share this seam.
+pub(crate) fn prepare_session(
+    config: &Config,
+    reference: &Reference,
+    model: &Path,
+) -> Result<Session> {
     let language = spqx_core::worker::normalize_language(&config.voice.language);
-    let session = if let Some(frozen) = &reference.frozen {
-        load_frozen_session(
-            config,
-            frozen,
-            reference.icl_context.as_ref(),
-            &language,
-            reference.seed,
-        )?
+    if let Some(speaker) = &reference.frozen {
+        if let Some(context) = &reference.icl_context {
+            let prompt = spqx_core::icl::FrozenIcl::new(speaker.clone(), context.clone())?;
+            Session::load_frozen_icl(model, &prompt, &language, reference.seed, &config.engine)
+        } else {
+            Session::load_frozen(model, speaker, &language, reference.seed, &config.engine)
+        }
     } else {
         if reference.icl_context.is_some() {
             bail!("ICL context has no frozen speaker vector; no reference fallback");
         }
         Session::load(
-            &resolve_model_dir(config)?,
+            model,
             &reference.wav,
             &reference.text,
             &language,
             &config.engine,
         )?
-    };
-
-    stream_session(config, &session, text, reference.frozen.is_none(), on_chunk)
+        .with_seed(reference.seed)
+    }
 }
 
 /// One explicit frozen-mode choice shared by preview and canonical consumption.
@@ -175,18 +209,19 @@ pub fn design_streaming(
     )?;
     let prepare_s = started.elapsed().as_secs_f64();
     Ok((
-        stream_session(config, &session, text, false, on_chunk)?,
+        stream_session(config, &session, text, false, on_chunk, || false)?,
         prepare_s,
         model,
     ))
 }
 
-fn stream_session(
+pub(crate) fn stream_session(
     config: &Config,
     session: &Session,
     text: &str,
     gate_leading: bool,
     mut on_chunk: impl FnMut(&[f32]) + Send,
+    cancelled: impl Fn() -> bool + Send + Sync,
 ) -> Result<SynthStats> {
     let sample_rate = config.audio.sample_rate_hz;
     let started = std::time::Instant::now();
@@ -205,42 +240,54 @@ fn stream_session(
         text,
         &sampling,
         |chunk, chunk_sr| {
-            let mut buffer = if chunk_sr == sample_rate {
-                chunk.to_vec()
-            } else {
-                match resample(chunk, chunk_sr, sample_rate) {
-                    Ok(samples) => samples,
-                    Err(error) => {
-                        stream_error = Some(error);
-                        return false;
-                    }
+            let mut buffer = match normalized_chunk(chunk, chunk_sr, sample_rate) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    stream_error = Some(error);
+                    return false;
                 }
             };
             if first {
                 first = false;
                 ttfa_s = started.elapsed().as_secs_f64();
                 if gate_leading {
-                    spqx_core::postprocess::gate_leading_nonspeech(&mut buffer, sample_rate);
+                    spqx_core::postprocess::gate_leading_nonspeech(buffer.to_mut(), sample_rate);
                 }
             }
             audio_samples += buffer.len();
             on_chunk(&buffer);
             true
         },
-        || false,
+        &cancelled,
     )?;
     if let Some(error) = stream_error {
-        return Err(error.into());
+        return Err(error);
     }
 
+    if cancelled() || stop == Stop::Cancelled {
+        bail!("synthesis cancelled");
+    }
     Ok(SynthStats {
-        backend: session.backend_name(),
+        backend: session.backend_name().to_string(),
+        request_ttfa_s: ttfa_s,
         ttfa_s,
         wall_s: started.elapsed().as_secs_f64(),
         audio_s: audio_samples as f64 / sample_rate as f64,
         sample_rate,
         eos_reached: stop == Stop::Eos,
+        ..Default::default()
     })
+}
+
+pub(crate) fn normalized_chunk(
+    samples: &[f32],
+    source: u32,
+    target: u32,
+) -> Result<std::borrow::Cow<'_, [f32]>> {
+    if source == target {
+        return Ok(std::borrow::Cow::Borrowed(samples));
+    }
+    Ok(std::borrow::Cow::Owned(resample(samples, source, target)?))
 }
 
 pub(crate) fn expand(path: &str) -> PathBuf {
@@ -250,4 +297,32 @@ pub(crate) fn expand(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+    #[test]
+    fn same_rate_borrows_exact_bits_and_mutating_gate_cannot_change_the_source() {
+        let source = [f32::from_bits(0x80000000), f32::from_bits(1), 0.25];
+        let mut chunk = normalized_chunk(&source, 24000, 24000).unwrap();
+        assert!(matches!(chunk, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(chunk.as_ptr(), source.as_ptr());
+        chunk.to_mut()[2] = 0.5;
+        assert_eq!(source[2], 0.25);
+        assert_eq!(chunk[0].to_bits(), 0x80000000);
+        assert_eq!(chunk[1].to_bits(), 1);
+    }
+    #[test]
+    fn resampling_remains_the_existing_core_operation() {
+        let source: Vec<f32> = (0..2400).map(|n| (n as f32 * 0.1).sin() * 0.1).collect();
+        let expected = resample(&source, 24000, 16000).unwrap();
+        let actual = normalized_chunk(&source, 24000, 16000).unwrap();
+        assert!(matches!(actual, std::borrow::Cow::Owned(_)));
+        assert!(actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(actual.len(), expected.len());
+    }
 }

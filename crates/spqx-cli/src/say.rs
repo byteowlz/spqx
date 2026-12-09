@@ -32,8 +32,8 @@ pub struct SayArgs {
     /// Explicit synthesis language (separate from the archived reference language).
     #[arg(long)]
     pub language: Option<String>,
-    /// Override a saved frozen voice's sampler seed.
-    #[arg(long, requires = "voice_id")]
+    /// Explicit sampler seed, scoped to the selected engine/model.
+    #[arg(long)]
     pub seed: Option<u64>,
     /// Reference WAV for ad-hoc voice cloning (bypasses the registry).
     #[arg(long, value_name = "WAV")]
@@ -50,6 +50,9 @@ pub struct SayArgs {
     /// Do not play audio live (implied when only --out is given with --quiet).
     #[arg(long)]
     pub no_play: bool,
+    /// Bypass the private warm worker and run the original one-shot path.
+    #[arg(long)]
+    pub cold: bool,
 }
 
 impl SayArgs {
@@ -105,7 +108,7 @@ pub fn run(args: SayArgs, common: &CommonOpts) -> Result<()> {
     };
 
     let mut wav_samples: Vec<f32> = Vec::new();
-    let stats = engine::synthesize_streaming(&config, &reference, &text, |chunk| {
+    let stats = crate::warm::synthesize(&config, &reference, &text, args.cold, |chunk| {
         if want_wav {
             wav_samples.extend_from_slice(chunk);
         }
@@ -184,6 +187,10 @@ fn report(
             "rtf": (rtf * 1000.0).round() / 1000.0,
             "sample_rate": stats.sample_rate,
             "eos_reached": stats.eos_reached,
+            "cache_hit": stats.cache_hit,
+            "model_resolve_ms": (stats.model_resolve_s * 1000.0).round(),
+            "prepare_ms": (stats.prepare_s * 1000.0).round(),
+            "request_ttfa_ms": (stats.request_ttfa_s * 1000.0).round(),
             "wav": wav_path.map(|p| p.display().to_string()),
         });
         println!("{}", serde_json::to_string(&obj).unwrap_or_default());

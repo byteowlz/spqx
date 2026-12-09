@@ -127,6 +127,13 @@ Use a lawful, same-language reference with its matching transcript. Conditioning
 
 Standalone `spqx-tts-worker` accepts `--backend`, `--device`, `--engine-library`, and `--codec`; `--device` is now honored, defaults to `auto`, and is no longer an ignored Python-compatibility flag. MLX accepts auto/Metal; explicit CUDA requests on MLX fail. Other legacy compatibility flags, including `--seed`, retain their previous limitations.
 
+## Request-scoped voices
+
+The optional MLX voice-bank extension preserves the original binary frames and
+adds explicit capabilities plus version-2 registry voice/language requests. GGML
+and legacy tch keep their fixed-voice behavior and report overrides unavailable;
+there is no model-per-cached-voice fallback. See [worker-protocol.md](worker-protocol.md).
+
 ## Streaming bounds and remaining work
 
 The 9-byte frame protocol, request IDs, mono PCM16 and error/done frames are unchanged. GGML prepares reference latents once and polls cancellation on its compute thread. The native GGML chunk ramp differs from MLX's fixed frame policy. GGML frame-cap detection is conservative: reaching the cap is an error even if EOS coincides exactly with it; the pinned ABI does not return a distinct EOS reason. CLI generation now uses the same 1,536-frame ceiling as the worker and fails on truncation rather than claiming completion.

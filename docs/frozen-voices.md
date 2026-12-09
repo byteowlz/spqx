@@ -1,6 +1,6 @@
 # Frozen voices and PCA
 
-Keep the voice you actually auditioned: **exact vector + WAV + matching text + model scope**, with the fitted PCA bank/settings if edited. A prompt/seed alone is not the saved voice. See [ADR 0002](adr/0002-frozen-conditioning-voices.md).
+Keep the voice you actually auditioned: **exact vector + WAV + matching text + model scope**, with the fitted PCA bank/settings if edited. A prompt/seed alone is not the saved voice.
 
 ## Describe once, then freeze
 

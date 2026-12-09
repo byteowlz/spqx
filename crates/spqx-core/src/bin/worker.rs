@@ -45,6 +45,14 @@ struct Args {
     #[arg(long)]
     serve: bool,
 
+    /// Optional read-only legacy reference registry for version-2 per-request names.
+    #[arg(long)]
+    voices_dir: Option<PathBuf>,
+
+    /// Additional prepared voice/language entries, excluding the pinned default.
+    #[arg(long,default_value_t=8,value_parser=clap::value_parser!(u8).range(0..=64))]
+    voice_cache_size: u8,
+
     /// Path to the model directory. `--model-name` is accepted as the Python-compatible alias.
     #[arg(long, alias = "model-name", default_value = DEFAULT_MODEL_PATH)]
     model_path: PathBuf,
@@ -199,10 +207,14 @@ fn main() -> anyhow::Result<()> {
     };
     let default_engine = options == spqx_core::synthesis::EngineOptions::default();
     if args.serve {
-        if default_engine {
+        let registry = args.voices_dir.as_ref().map(|dir| worker::VoiceRegistry {
+            directory: expanduser(dir),
+            capacity: usize::from(args.voice_cache_size),
+        });
+        if registry.is_none() && default_engine {
             worker::run_stdio(config)
         } else {
-            worker::run_stdio_with_engine(config, options)
+            worker::run_stdio_with_voices(config, options, registry)
         }
     } else {
         let text = match (&args.text, &args.text_file) {

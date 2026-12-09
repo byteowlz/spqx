@@ -5,6 +5,7 @@
 //! low-latency runtimes like foxline; this CLI is the interface for
 //! everything else.
 
+mod batch;
 mod bundles;
 mod config;
 mod design;
@@ -12,10 +13,12 @@ mod engine;
 mod models;
 mod paths;
 mod playback;
+mod project;
 mod say;
 mod serve;
 mod voice_source;
 mod voices;
+mod warm;
 mod workbench;
 
 use std::io::Write;
@@ -108,6 +111,10 @@ impl CommonOpts {
 enum Command {
     /// Speak text with live playback and/or WAV output
     Say(say::SayArgs),
+    /// Resumable JSONL bulk synthesis with one model load (phase 1: sequential).
+    Batch(batch::BatchArgs),
+    /// Inspect and edit durable speech projects without starting an engine.
+    Project(project::ProjectArgs),
     /// Prefetch the configured pinned model without running inference.
     Models {
         #[command(subcommand)]
@@ -121,6 +128,17 @@ enum Command {
     Voices(voices::VoicesArgs),
     /// Run the binary-framed worker protocol on stdin/stdout
     Serve(serve::ServeArgs),
+    /// Start, supervise or inspect the private local synthesis service
+    Service(warm::ServiceArgs),
+    #[command(hide = true)]
+    WarmWorker {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        idle_seconds: u64,
+        #[arg(long)]
+        persistent: bool,
+    },
     /// Inspect and manage configuration
     Config {
         #[command(subcommand)]
@@ -162,6 +180,8 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Say(args) => say::run(args, &cli.common),
+        Command::Batch(args) => batch::run(args, &cli.common),
+        Command::Project(args) => project::run(args, &cli.common),
         Command::Models {
             command: ModelsCommand::Download { purpose },
         } => {
@@ -179,6 +199,12 @@ fn main() -> Result<()> {
         Command::Lab(args) => workbench::run(args, &cli.common),
         Command::Voices(args) => voices::run(args, &cli.common),
         Command::Serve(args) => serve::run(args, &cli.common),
+        Command::Service(args) => args.run(&cli.common),
+        Command::WarmWorker {
+            root,
+            idle_seconds,
+            persistent,
+        } => warm::worker(root, idle_seconds, persistent),
         Command::Config { command } => run_config(command, &cli.common),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();

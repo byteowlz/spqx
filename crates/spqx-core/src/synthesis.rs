@@ -140,9 +140,13 @@ pub fn ggml_device(device: &str) -> Result<Option<String>> {
     Ok(Some(value.to_owned()))
 }
 
+/// Process-local allocator bounds and memory observations.
+pub mod memory;
+
 /// One loaded engine with checkpoint-scoped reference or description conditioning.
 /// A description session samples candidates; it does not establish a persistent voice identity.
 pub struct Session {
+    default_seed: Option<u64>,
     kind: Backend,
     inner: Inner,
 }
@@ -161,14 +165,35 @@ impl Session {
         language: &str,
         options: &EngineOptions,
     ) -> Result<Self> {
+        Self::load_reference(model, reference, transcript, language, options, false)
+    }
+    /// Load one model plus reusable reference encoders for a bounded voice bank.
+    pub fn load_voice_bank(
+        model: &Path,
+        reference: &Path,
+        transcript: &str,
+        language: &str,
+        options: &EngineOptions,
+    ) -> Result<Self> {
+        Self::load_reference(model, reference, transcript, language, options, true)
+    }
+    fn load_reference(
+        model: &Path,
+        reference: &Path,
+        transcript: &str,
+        language: &str,
+        options: &EngineOptions,
+        reuse: bool,
+    ) -> Result<Self> {
         if transcript.trim().is_empty() {
             bail!("reference transcript must not be empty");
         }
+        let _ = reuse;
         let kind = select_backend(model, options.backend)?;
         let inner = match kind {
             #[cfg(any(spqx_mlx, feature = "tch-backend"))]
             Backend::Mlx | Backend::Tch => Inner::Native(Box::new(NativeSession::load(
-                model, reference, transcript, language, options,
+                model, reference, transcript, language, options, reuse,
             )?)),
             #[cfg(feature = "qwentts")]
             Backend::Ggml => Inner::Ggml(crate::ggml::Session::load(
@@ -176,7 +201,11 @@ impl Session {
             )?),
             _ => bail!("engine is not compiled in"),
         };
-        Ok(Self { kind, inner })
+        Ok(Self {
+            kind,
+            inner,
+            default_seed: None,
+        })
     }
     /// Load a VoiceDesign checkpoint once, without reference audio or a preset speaker.
     /// Repeated synthesis reuses the model and description, not an enrolled identity.
@@ -288,8 +317,65 @@ impl Session {
                 "requested non-reference conditioning"
             ),
         };
-        Ok(Self { kind, inner })
+        Ok(Self {
+            kind,
+            inner,
+            default_seed: None,
+        })
     }
+    /// Whether additional reference voices can share this session's loaded model.
+    /// Unsupported engines must not emulate reuse by loading a model per voice.
+    pub fn supports_voice_reuse(&self) -> bool {
+        #[cfg(spqx_mlx)]
+        if let Inner::Native(native) = &self.inner {
+            return native.encoders.is_some();
+        }
+        false
+    }
+
+    /// Prepare another voice/language while retaining the same immutable MLX model.
+    /// Generated KV and vocoder state are still fresh for every utterance.
+    pub fn prepare_reference(
+        &self,
+        reference: &Path,
+        transcript: &str,
+        language: &str,
+    ) -> Result<Self> {
+        if transcript.trim().is_empty()
+            || transcript.contains('\0')
+            || language.is_empty()
+            || language.contains('\0')
+        {
+            bail!("invalid voice reference transcript/language");
+        }
+        #[cfg(spqx_mlx)]
+        if let Inner::Native(native) = &self.inner {
+            return Ok(Self {
+                kind: self.kind,
+                default_seed: self.default_seed,
+                inner: Inner::Native(Box::new(
+                    native.prepare_reference(reference, transcript, language)?,
+                )),
+            });
+        }
+        let _ = reference;
+        bail!("shared-model per-request voice preparation is unavailable for this engine")
+    }
+
+    /// Rebuild only language-dependent reference prefixes, sharing the encoded voice and model.
+    pub fn prepare_language(&self, language: &str) -> Result<Self> {
+        #[cfg(spqx_mlx)]
+        if let Inner::Native(native) = &self.inner {
+            return Ok(Self {
+                kind: self.kind,
+                default_seed: self.default_seed,
+                inner: Inner::Native(Box::new(native.prepare_language(language)?)),
+            });
+        }
+        let _ = language;
+        bail!("shared-model language preparation is unavailable for this engine")
+    }
+
     /// Export the raw speaker vector from native reference preparation, without recognition enrollment.
     pub fn frozen_conditioning(&self) -> Result<crate::conditioning::FrozenConditioning> {
         match &self.inner {
@@ -319,11 +405,92 @@ impl Session {
             Backend::Auto => "auto",
         }
     }
+    /// Select a default request seed without reloading conditioning or weights.
+    pub fn with_seed(mut self, seed: Option<u64>) -> Result<Self> {
+        checked_seed(seed)?;
+        if seed.is_some() && self.kind == Backend::Tch {
+            bail!("deterministic request seeds are unavailable for legacy tch");
+        }
+        self.default_seed = seed;
+        Ok(self)
+    }
+    /// Stream one independently seeded utterance, scoped to the engine/model.
+    pub fn synthesize_seeded<F, C>(
+        &self,
+        text: &str,
+        sampling: &Sampling,
+        seed: u64,
+        audio: F,
+        cancelled: C,
+    ) -> Result<Stop>
+    where
+        F: FnMut(&[f32], u32) -> bool + Send,
+        C: Fn() -> bool + Send + Sync,
+    {
+        checked_seed(Some(seed))?;
+        if self.kind == Backend::Tch {
+            bail!("deterministic request seeds are unavailable for legacy tch");
+        }
+        self.synthesize_request(text, sampling, Some(seed), audio, cancelled)
+    }
+    /// Load one unconditioned MLX owner, not a model per voice.
+    pub fn load_model(model: &Path, options: &EngineOptions, design: bool) -> Result<Self> {
+        #[cfg(spqx_mlx)]
+        if select_backend(model, options.backend)? == Backend::Mlx {
+            return Ok(Self {
+                kind: Backend::Mlx,
+                default_seed: None,
+                inner: Inner::Native(Box::new(NativeSession::load_model(model, options, design)?)),
+            });
+        }
+        let _ = (model, options, design);
+        bail!("unconditioned model sharing is currently available only for MLX")
+    }
+    /// Prepare another description/language on the same VoiceDesign owner.
+    pub fn prepare_description(&self, description: &str, language: &str) -> Result<Self> {
+        validate_design(description, language, None)?;
+        #[cfg(spqx_mlx)]
+        if let Inner::Native(native) = &self.inner {
+            crate::voice_design::check_model(native.inference.config())?;
+            let session = native
+                .inference
+                .prepare_voice_design_session(description, language)?;
+            return Ok(Self {
+                kind: self.kind,
+                default_seed: self.default_seed,
+                inner: Inner::Native(Box::new(NativeSession {
+                    model: native.model.clone(),
+                    inference: std::rc::Rc::clone(&native.inference),
+                    encoders: None,
+                    mode: NativeMode::Design {
+                        session,
+                        seed: None,
+                    },
+                    reference_data: None,
+                })),
+            });
+        }
+        bail!("shared description preparation is unavailable for this engine")
+    }
     /// Stream decoded mono f32 PCM. Callbacks may execute on the native worker thread.
     pub fn synthesize<F, C>(
         &self,
         text: &str,
         sampling: &Sampling,
+        audio: F,
+        cancelled: C,
+    ) -> Result<Stop>
+    where
+        F: FnMut(&[f32], u32) -> bool + Send,
+        C: Fn() -> bool + Send + Sync,
+    {
+        self.synthesize_request(text, sampling, self.default_seed, audio, cancelled)
+    }
+    fn synthesize_request<F, C>(
+        &self,
+        text: &str,
+        sampling: &Sampling,
+        seed_override: Option<u64>,
         audio: F,
         cancelled: C,
     ) -> Result<Stop>
@@ -347,7 +514,11 @@ impl Session {
                 let mut audio = audio;
                 let deliver = |samples: &[f32], rate| !cancelled() && audio(samples, rate);
                 let stop = match &native.mode {
+                    #[cfg(spqx_mlx)]
+                    NativeMode::Unprepared => bail!("prepare a voice before synthesis"),
                     NativeMode::Reference(reference) => {
+                        #[cfg(spqx_mlx)]
+                        let _seed = seed_override.map(|s| crate::random::SeedGuard::new(Some(s)));
                         native.inference.generate_with_icl_session_streaming(
                             reference,
                             text,
@@ -360,7 +531,7 @@ impl Session {
                     }
                     #[cfg(spqx_mlx)]
                     NativeMode::FrozenIcl { session, seed, .. } => {
-                        let _seed = crate::random::SeedGuard::new(*seed);
+                        let _seed = crate::random::SeedGuard::new(seed_override.or(*seed));
                         native.inference.generate_with_icl_session_streaming(
                             session,
                             text,
@@ -374,7 +545,7 @@ impl Session {
                     #[cfg(spqx_mlx)]
                     NativeMode::Design { session, seed } => {
                         // Each request replays the same seeded key sequence.
-                        let _seed = crate::random::SeedGuard::new(*seed);
+                        let _seed = crate::random::SeedGuard::new(seed_override.or(*seed));
                         native.inference.generate_with_design_session_streaming(
                             session,
                             text,
@@ -389,9 +560,25 @@ impl Session {
                 Ok(stop)
             }
             #[cfg(feature = "qwentts")]
-            Inner::Ggml(engine) => engine.synthesize(text, sampling, audio, cancelled),
+            Inner::Ggml(engine) => {
+                engine.synthesize(text, sampling, seed_override, audio, cancelled)
+            }
         }
     }
+    /// Drop a prepared session and release unused native allocations afterwards.
+    /// A persistent idle worker must not keep freed model weights in the MLX pool.
+    pub fn release(self) {
+        #[cfg(spqx_mlx)]
+        let native = self.kind == Backend::Mlx;
+        drop(self);
+        #[cfg(spqx_mlx)]
+        if native {
+            unsafe {
+                crate::backend::mlx::ffi::mlx_clear_cache();
+            }
+        }
+    }
+
     /// Release native transient caches without initializing an unrelated engine.
     pub fn clear_cache(&self) {
         #[cfg(spqx_mlx)]
@@ -434,12 +621,70 @@ fn checked_seed(seed: Option<u64>) -> Result<i64> {
         .unwrap_or(-1))
 }
 
+#[cfg(all(test, spqx_mlx))]
+mod voice_reuse_native_tests;
+
 #[cfg(any(spqx_mlx, feature = "tch-backend"))]
 struct NativeSession {
+    #[cfg(spqx_mlx)]
+    model: PathBuf,
+    #[cfg(spqx_mlx)]
+    inference: std::rc::Rc<crate::inference::TTSInference>,
+    #[cfg(all(feature = "tch-backend", not(spqx_mlx)))]
     inference: crate::inference::TTSInference,
+    #[cfg(spqx_mlx)]
+    encoders: Option<std::rc::Rc<ReferenceEncoders>>,
     mode: NativeMode,
     #[cfg(spqx_mlx)]
     reference_data: Option<NativeReferenceData>,
+}
+#[cfg(any(spqx_mlx, feature = "tch-backend"))]
+struct PreparedReference {
+    session: crate::inference::IclSession,
+    embedding: crate::tensor::Tensor,
+    codes: Vec<Vec<i64>>,
+    audio_sha256: String,
+}
+#[cfg(any(spqx_mlx, feature = "tch-backend"))]
+struct ReferenceEncoders {
+    speaker: crate::speaker_encoder::SpeakerEncoder,
+    audio: crate::audio_encoder::AudioEncoder,
+}
+#[cfg(any(spqx_mlx, feature = "tch-backend"))]
+impl ReferenceEncoders {
+    fn prepare(
+        &self,
+        inference: &crate::inference::TTSInference,
+        reference: &Path,
+        transcript: &str,
+        language: &str,
+    ) -> Result<PreparedReference> {
+        let audio_sha256 = crate::conditioning::hash_file(reference)?;
+        let (samples, rate) = crate::audio::load_wav_file(
+            reference.to_str().context("reference path must be UTF-8")?,
+        )?;
+        if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
+            bail!("reference audio must contain finite samples");
+        }
+        if crate::conditioning::hash_file(reference)? != audio_sha256 {
+            bail!("reference audio changed during preparation");
+        }
+        let wanted = inference.config().speaker_encoder_config.sample_rate;
+        let samples = if rate == wanted {
+            samples
+        } else {
+            crate::audio::resample(&samples, rate, wanted)?
+        };
+        let embedding = self.speaker.extract_embedding(&samples)?;
+        let codes = self.audio.encode(&samples)?;
+        let session = inference.prepare_icl_session(transcript, &codes, &embedding, language)?;
+        Ok(PreparedReference {
+            session,
+            embedding,
+            codes,
+            audio_sha256,
+        })
+    }
 }
 #[cfg(spqx_mlx)]
 struct NativeReferenceData {
@@ -451,6 +696,8 @@ struct NativeReferenceData {
 }
 #[cfg(any(spqx_mlx, feature = "tch-backend"))]
 enum NativeMode {
+    #[cfg(spqx_mlx)]
+    Unprepared,
     Reference(crate::inference::IclSession),
     #[cfg(spqx_mlx)]
     FrozenIcl {
@@ -466,19 +713,52 @@ enum NativeMode {
 }
 #[cfg(any(spqx_mlx, feature = "tch-backend"))]
 impl NativeSession {
+    #[cfg(spqx_mlx)]
+    fn load_model(model: &Path, options: &EngineOptions, design: bool) -> Result<Self> {
+        if !["auto", "metal", "gpu"].contains(&options.device.to_lowercase().as_str()) {
+            bail!("MLX requires its Metal device");
+        }
+        let config = crate::config::Qwen3TTSConfig::from_file(&model.join("config.json"))?;
+        if design {
+            crate::voice_design::check_model(&config)?;
+        } else if config.tts_model_type.as_deref() != Some("base") {
+            bail!("reference bulk generation requires a Base checkpoint");
+        }
+        crate::backend::mlx::stream::init_mlx(true);
+        let device = crate::tensor::Device::Cpu;
+        let inference = crate::inference::TTSInference::new(model, device)?;
+        let encoders = if design {
+            None
+        } else {
+            Some(std::rc::Rc::new(ReferenceEncoders {
+                speaker: crate::speaker_encoder::SpeakerEncoder::load(
+                    inference.weights(),
+                    &config.speaker_encoder_config,
+                    device,
+                )?,
+                audio: crate::audio_encoder::AudioEncoder::load(
+                    &model.join("speech_tokenizer/model.safetensors"),
+                    device,
+                )?,
+            }))
+        };
+        Ok(Self {
+            model: model.into(),
+            inference: std::rc::Rc::new(inference),
+            encoders,
+            mode: NativeMode::Unprepared,
+            reference_data: None,
+        })
+    }
     fn load(
         model: &Path,
         reference: &Path,
         transcript: &str,
         language: &str,
         options: &EngineOptions,
+        reuse: bool,
     ) -> Result<Self> {
-        use crate::{
-            audio::{load_wav_file, resample},
-            audio_encoder::AudioEncoder,
-            speaker_encoder::SpeakerEncoder,
-            tensor::Device,
-        };
+        use crate::{audio_encoder::AudioEncoder, speaker_encoder::SpeakerEncoder, tensor::Device};
         #[cfg(spqx_mlx)]
         if !["auto", "metal", "gpu"].contains(&options.device.to_lowercase().as_str()) {
             bail!("MLX requires its Metal device; select GGML plus GGUF assets for another device");
@@ -502,25 +782,30 @@ impl NativeSession {
         )?;
         let encoder =
             AudioEncoder::load(&model.join("speech_tokenizer/model.safetensors"), device)?;
-        #[cfg(spqx_mlx)]
-        let audio_sha256 = crate::conditioning::hash_file(reference)?;
-        let (samples, rate) =
-            load_wav_file(reference.to_str().context("reference path must be UTF-8")?)?;
-        #[cfg(spqx_mlx)]
-        if crate::conditioning::hash_file(reference)? != audio_sha256 {
-            bail!("reference audio changed during preparation");
-        }
-        let wanted = inference.config().speaker_encoder_config.sample_rate;
-        let samples = if rate == wanted {
-            samples
-        } else {
-            resample(&samples, rate, wanted)?
+        let encoders = ReferenceEncoders {
+            speaker,
+            audio: encoder,
         };
-        let embedding = speaker.extract_embedding(&samples)?;
-        let codes = encoder.encode(&samples)?;
-        let reference = inference.prepare_icl_session(transcript, &codes, &embedding, language)?;
+        let PreparedReference {
+            session: reference,
+            embedding,
+            codes,
+            audio_sha256,
+        } = encoders.prepare(&inference, reference, transcript, language)?;
+        #[cfg(not(spqx_mlx))]
+        let _ = (&embedding, &codes, &audio_sha256, reuse);
+        #[cfg(spqx_mlx)]
+        let inference = std::rc::Rc::new(inference);
         Ok(Self {
+            #[cfg(spqx_mlx)]
+            model: model.to_owned(),
             inference,
+            #[cfg(spqx_mlx)]
+            encoders: if reuse {
+                Some(std::rc::Rc::new(encoders))
+            } else {
+                None
+            },
             mode: NativeMode::Reference(reference),
             #[cfg(spqx_mlx)]
             reference_data: Some(NativeReferenceData {
@@ -532,6 +817,70 @@ impl NativeSession {
             }),
         })
     }
+    #[cfg(spqx_mlx)]
+    fn prepare_reference(
+        &self,
+        reference: &Path,
+        transcript: &str,
+        language: &str,
+    ) -> Result<Self> {
+        let encoders = self
+            .encoders
+            .as_ref()
+            .context("reference encoders unavailable")?;
+        let PreparedReference {
+            session,
+            embedding,
+            codes,
+            audio_sha256,
+        } = encoders.prepare(&self.inference, reference, transcript, language)?;
+        Ok(Self {
+            #[cfg(spqx_mlx)]
+            model: self.model.clone(),
+            inference: std::rc::Rc::clone(&self.inference),
+            encoders: self.encoders.clone(),
+            mode: NativeMode::Reference(session),
+            reference_data: Some(NativeReferenceData {
+                model: self.model.clone(),
+                text: transcript.into(),
+                audio_sha256,
+                embedding,
+                codes,
+            }),
+        })
+    }
+
+    #[cfg(spqx_mlx)]
+    fn prepare_language(&self, language: &str) -> Result<Self> {
+        if language.is_empty() || language.contains('\0') {
+            bail!("invalid language");
+        }
+        let data = self
+            .reference_data
+            .as_ref()
+            .context("session has no reusable reference")?;
+        let session = self.inference.prepare_icl_session(
+            &data.text,
+            &data.codes,
+            &data.embedding,
+            language,
+        )?;
+        Ok(Self {
+            #[cfg(spqx_mlx)]
+            model: self.model.clone(),
+            inference: std::rc::Rc::clone(&self.inference),
+            encoders: self.encoders.clone(),
+            mode: NativeMode::Reference(session),
+            reference_data: Some(NativeReferenceData {
+                model: data.model.clone(),
+                text: data.text.clone(),
+                audio_sha256: data.audio_sha256.clone(),
+                embedding: data.embedding.shallow_clone(),
+                codes: data.codes.clone(),
+            }),
+        })
+    }
+
     /// Description-only conditioning: official prompt, no speaker, explicit checkpoint kind.
     #[cfg(spqx_mlx)]
     fn load_design(
@@ -554,7 +903,10 @@ impl NativeSession {
         let inference = crate::inference::TTSInference::new(model, crate::tensor::Device::Cpu)?;
         let session = inference.prepare_voice_design_session(description, language)?;
         Ok(Self {
-            inference,
+            #[cfg(spqx_mlx)]
+            model: model.to_owned(),
+            inference: std::rc::Rc::new(inference),
+            encoders: None,
             mode: NativeMode::Design { session, seed },
             reference_data: None,
         })
@@ -582,7 +934,10 @@ impl NativeSession {
         let session =
             inference.prepare_icl_session(&prompt.context.text, &codes, &embedding, language)?;
         Ok(Self {
-            inference,
+            #[cfg(spqx_mlx)]
+            model: model.to_owned(),
+            inference: std::rc::Rc::new(inference),
+            encoders: None,
             mode: NativeMode::FrozenIcl {
                 session,
                 prompt: Box::new(prompt.clone()),
