@@ -17,7 +17,7 @@ if [[ $(printf '%s\n' "${actual[@]}" | sort) != $(printf '%s\n' "${expected[@]}"
 fi
 for archive in "${expected[@]}"; do
     if [[ ! -s "$archive" || ! -f "$archive.sha256" ]] ||
-        ! sha256sum -- "$archive" | cmp -s - "$archive.sha256"; then
+        ! sha256sum -- "$archive" | cmp -s - <(awk '{ sub(/\r$/, ""); print }' "$archive.sha256"); then
         printf 'Missing archive or checksum mismatch: %s\n' "$archive" >&2
         exit 1
     fi
