@@ -1,4 +1,4 @@
-# Native bundles are built/staged here; byt owns checksums and publishing.
+# Native bundles are built/staged here; verify the complete matrix before publishing.
 # No models/recordings are downloaded or redistributed. Hosted builds do not
 # establish model/GPU/playback qualification; see docs/portable-engines.md.
 name: release
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag
+        description: Existing release tag (select the same tag as the workflow ref)
         required: true
         type: string
 permissions:
@@ -20,8 +20,6 @@ jobs:
   publish:
     needs: bundles
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/byteowlz/byt:latest
     steps:
       - uses: actions/checkout@v4
 
@@ -32,9 +30,22 @@ jobs:
           pattern: dist-*
           merge-multiple: true
 
-      - name: Checksums + GitHub release
+      - name: Verify archives and publish the existing tag
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          byt release checksums
-          byt release publish --tag "${{ inputs.tag || github.ref_name }}"
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          bash scripts/check-release-assets.sh dist/release
+          awk -v heading="## $RELEASE_TAG" '
+            $0 == heading { matched=1; next }
+            matched && /^## / { exit }
+            matched { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if [[ -s "$RUNNER_TEMP/release-notes.md" ]]; then
+            notes=(--notes-file "$RUNNER_TEMP/release-notes.md")
+          else
+            notes=(--generate-notes)
+          fi
+          gh release create --verify-tag --title "$RELEASE_TAG" "${notes[@]}" "$RELEASE_TAG" \
+            dist/release/*.tar.gz dist/release/*.zip dist/release/checksums.txt
