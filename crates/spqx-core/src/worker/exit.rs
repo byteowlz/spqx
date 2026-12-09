@@ -12,6 +12,17 @@ static REGISTERED: OnceLock<bool> = OnceLock::new();
 extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
 }
+// Exercise the C runtime that owns the callback. Rust's Windows process exit
+// can call ExitProcess without running C atexit callbacks.
+#[cfg(test)]
+pub(super) fn exit_via_crt(code: i32) -> ! {
+    extern "C" {
+        #[link_name = "exit"]
+        fn c_exit(status: i32) -> !;
+    }
+    unsafe { c_exit(code) }
+}
+
 extern "C" fn unreported_exit() {
     if !REPORTED.swap(true, Ordering::SeqCst) {
         let _=std::io::stderr().write_all(b"spqx worker exit: reason=unreported_process_exit (worker completion was not reached; see preceding diagnostics and process exit code/signal)\n");

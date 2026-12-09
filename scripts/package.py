@@ -184,7 +184,11 @@ def add_corresponding_sources(stage, args):
                         raise ValueError("compiled source differs from source archive: " + entry.name)
         copy_file(args.project_source, stage / "sources/spqx.tar.gz")
     else:
-        project = subprocess.check_output(["git", "archive", "--format=tar.gz", "HEAD", "Cargo.toml", "Cargo.lock", "crates", "scripts", "docs", "LICENSE", "README.md", "CHANGELOG.md", "CONTEXT.md", "justfile", "install.sh", "CLAUDE.md"], cwd=ROOT)
+        project = subprocess.check_output(
+            ["git", "archive", "--format=tar.gz", "HEAD", "Cargo.toml", "Cargo.lock",
+             "crates", "scripts", "docs", "LICENSE", "README.md", "CHANGELOG.md",
+             "justfile", "install.sh"], cwd=ROOT,
+        )
         (stage / "sources/spqx.tar.gz").write_bytes(project)
 
 

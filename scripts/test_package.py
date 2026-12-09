@@ -51,6 +51,29 @@ class Integrity(unittest.TestCase):
     def test_extra_file(self):
         (self.root/'unexpected.dll').write_bytes(b'not recorded')
         with self.assertRaises(ValueError): package.verify(self.root)
+    def test_corresponding_source_archive_works_without_private_agent_docs(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        repo = self.root / "checkout"
+        repo.mkdir()
+        paths = ("Cargo.toml", "Cargo.lock", "crates/demo.rs", "scripts/demo.sh",
+                 "docs/guide.md", "LICENSE", "README.md", "CHANGELOG.md", "justfile", "install.sh")
+        for name in paths:
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("synthetic fixture\n")
+        git = ["git", "-C", str(repo), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["add", "--", *paths], check=True)
+        subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
+        stage = self.root / "stage"
+        (stage / "sources").mkdir(parents=True)
+        with patch.object(package, "ROOT", repo):
+            package.add_corresponding_sources(stage, SimpleNamespace(native_source=None, project_source=None))
+        with tarfile.open(stage / "sources/spqx.tar.gz") as archive:
+            self.assertEqual({entry.name for entry in archive if entry.isfile()}, set(paths))
+
     def test_old_zip_timestamp(self):
         os.utime(self.root/'file',(0,0))
         archive=package.write_archive(self.root,True)

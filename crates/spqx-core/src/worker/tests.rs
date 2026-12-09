@@ -89,7 +89,11 @@ fn exit_diagnostics_cover_normal_failure_and_native_exit() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(code));
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "{mode}: expected {expected:?}; stderr={stderr:?}"
+        );
     }
 }
 #[test]
@@ -100,7 +104,7 @@ fn exit_child() {
         "eof" => Ok("stdin_eof"),
         "shutdown" => Ok("shutdown_frame"),
         "failure" => Err(anyhow::anyhow!("synthetic failure")),
-        "native" => std::process::exit(23),
+        "native" => exit::exit_via_crt(23),
         _ => panic!("bad test mode"),
     });
     assert_eq!(result.is_err(), mode == "failure");
