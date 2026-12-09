@@ -26,7 +26,8 @@ for line in Path('target/bundle-build.jsonl').read_text().splitlines():
 else: raise SystemExit('exact compiled MLX metallib not found')
 PY
 )
-    uv run --no-project scripts/native_materials.py target/release/build target/mlx-materials
+    # The JSON receipt names the same Cargo OUT_DIR used to build the metallib.
+    uv run --no-project scripts/native_materials.py "${metallib%/lib/mlx.metallib}" target/mlx-materials
     args+=(--native-source mlx-c --metallib "$metallib" --requirement 'macOS 15+, Apple Silicon, Metal device')
     for source in target/mlx-materials/*; do args+=(--material "$source"); done
 else

@@ -116,6 +116,22 @@ class Integrity(unittest.TestCase):
         self.assertNotIn("VCToolsRedistDir", builder)
         self.assertNotIn("--extra-library", builder)
 
+    def test_mlx_corresponding_sources_are_taken_from_the_selected_out_dir(self):
+        import tarfile
+        from native_materials import collect
+
+        build = self.root / "build"
+        chosen = build / "chosen/out"
+        for root, text in [(build / "other/out", "wrong"), (chosen, "compiled")]:
+            source = root / "build/_deps/mlx-src"
+            source.mkdir(parents=True)
+            (source / "source.cpp").write_text(text)
+        bundled = self.root / "materials"
+        records = collect(chosen, bundled)
+        self.assertEqual([r["component"] for r in records], ["mlx-src"])
+        with tarfile.open(bundled / records[0]["source_archive"]) as archive:
+            self.assertEqual(archive.extractfile("mlx-src/source.cpp").read(), b"compiled")
+
     def test_old_zip_timestamp(self):
         os.utime(self.root/'file',(0,0))
         archive=package.write_archive(self.root,True)
