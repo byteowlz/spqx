@@ -52,6 +52,7 @@ class Integrity(unittest.TestCase):
         (self.root/'unexpected.dll').write_bytes(b'not recorded')
         with self.assertRaises(ValueError): package.verify(self.root)
     def test_corresponding_source_archive_works_without_private_agent_docs(self):
+        import tarfile
         from types import SimpleNamespace
         from unittest.mock import patch
 
